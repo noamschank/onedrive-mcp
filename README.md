@@ -1,0 +1,149 @@
+# OneDrive connector for Claude
+
+Work with your OneDrive files in Claude, including **voice mode in the Claude phone app**: ask Claude to
+find a document, read you a judgment or your seminar paper, and change, comment on or save files, while
+you walk. Built for law students and lawyers who live in Word and PDF.
+
+- **Read:** PDF (with OCR for scanned pages in German, French and English), Word (numbered paragraphs,
+  footnotes, comments), PowerPoint (with speaker notes), Excel, plain text.
+- **Change Word documents:** directly or as **tracked changes**, and add **comments** under your name.
+  Footnotes, citations, fields and formatting you do not touch stay as they were.
+- **More:** edit PowerPoint text and Excel cells, save new files and folders, show which files were
+  read or changed.
+- **Safe by design:** Claude can only reach **one folder** of your OneDrive, asks before every change
+  (for Word: "direct or tracked?"), never deletes, moves or overwrites, and refuses to save over a version
+  that changed elsewhere. OneDrive's version history is your undo.
+
+```
+Claude (phone, desktop, web) ──HTTPS──> your small server at Fly.io ──Microsoft Graph──> OneDrive: Apps/<your app>
+```
+
+Cost: about **$1–2 a month** at [Fly.io](https://fly.io) (the server sleeps when idle and wakes in a few
+seconds). Microsoft's side is free. You need a private Microsoft account with OneDrive, Claude with custom
+connectors, and a Mac or Linux computer for the setup (about 30 minutes, once).
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `list_folder`, `search_files` | Browse and find files by name |
+| `read_file` | Read PDF, Word, PowerPoint, Excel, text (long files in parts) |
+| `pdf_page_images` | Show PDF pages as images (scans, handwriting, markings) |
+| `edit_word` | Replace text, insert or delete paragraphs; `mode`: `direct` or `tracked` |
+| `comment_word` | Add margin comments to words or paragraphs |
+| `edit_powerpoint`, `edit_excel` | Replace slide text, set cell values |
+| `create_file`, `create_folder` | New .docx, .xlsx, .md, .txt, .csv; never overwrites |
+| `activity_log` | Which files were read or changed, and when |
+
+## Setup
+
+### 1. Prepare
+
+- A [Fly.io](https://fly.io) account (needs a credit card) and `flyctl`:
+  ```bash
+  curl -L https://fly.io/install.sh | sh
+  ~/.fly/bin/flyctl auth login
+  ```
+- This repository and the first run of the setup script. It reserves your server address and prints your
+  **redirect URI**, which Azure needs in the next step:
+  ```bash
+  git clone https://github.com/noamschank/onedrive-mcp && cd onedrive-mcp
+  ./setup.sh
+  ```
+
+### 2. Register the app with Microsoft (Azure portal)
+
+Use your **private** Microsoft account. Tip: do all of this in a **private/incognito window** (Chrome works
+best), so a work or university account in your browser does not get in the way.
+
+1. Go to [portal.azure.com](https://portal.azure.com) and sign in.
+   - *"Selected user account does not exist in tenant 'Microsoft Services'"*: your account has no Azure
+     directory yet. Sign up once at [azure.microsoft.com/free](https://azure.microsoft.com/free) (free; it
+     may ask for a phone number and a card to verify you). Decline every paid upgrade. The app registration
+     stays free after the 30-day trial ends.
+   - *"Interaction required" / AADSTS50058*: cookies are blocked (Safari private windows do this). Use a
+     Chrome or Firefox private window.
+2. Search for **App registrations** → **+ New registration**:
+   - **Name:** e.g. `Claude-Files`. Your OneDrive folder will be called `Apps/<this name>`.
+   - **Supported account types:** **Personal Microsoft accounts only**.
+   - **Redirect URI:** platform **Web**, the address `./setup.sh` printed
+     (`https://onedrive-mcp-….fly.dev/ms/callback`).
+   - **Register.** Note the **Application (client) ID** on the next page.
+3. **API permissions:** remove `User.Read` (… → Remove permission). **+ Add a permission** → Microsoft
+   Graph → **Delegated permissions** → tick **Files.ReadWrite.AppFolder** and **offline_access** → Add.
+   These two must be the only ones. Do **not** add `Files.ReadWrite` or `Files.ReadWrite.All` (whole
+   OneDrive); the connector refuses to run if Microsoft grants them.
+4. **Certificates & secrets** → **+ New client secret**, 24 months → **Add**. Copy the **Value** column
+   right away (it is shown once; the "Secret ID" is not needed).
+
+### 3. Deploy
+
+Run the setup script again and answer its questions (client ID, app name, your name for comments, the
+secret value; typing the secret is hidden):
+
+```bash
+./setup.sh
+```
+
+It creates an encrypted 1 GB volume, stores the secret and a new random **connector passphrase** as Fly.io
+secrets (on a Mac the passphrase also goes into your Keychain:
+`security find-generic-password -s onedrive-mcp -w | pbcopy` copies it), and deploys.
+
+### 4. Connect OneDrive (once)
+
+Open `https://<your-app>.fly.dev/ms/login`, paste the passphrase, sign in with your private Microsoft
+account and accept (it should only ask for "its own app folder" and to keep access; Microsoft may call the
+app unverified, because it is your own). The page ends with *Connected* and the folder name. The folder
+appears in OneDrive as soon as something is saved into it. Microsoft ends this sign-in after about 90 days
+without use; then open the page again.
+
+### 5. Add it to Claude
+
+Claude → **Settings → Connectors → Add custom connector**: name `OneDrive`, URL
+`https://<your-app>.fly.dev/mcp` → **Add** → **Connect**, paste the passphrase → **Allow Claude access**.
+It then works on your phone too. Try: *"What's in my OneDrive folder?"*
+
+Then move the folders Claude should work with into `OneDrive/Apps/<app name>` (in Finder, Explorer or at
+onedrive.com). Sharing links keep working after the move.
+
+## Security
+
+- **Least privilege at Microsoft:** `Files.ReadWrite.AppFolder` only. A stolen token reaches nothing but
+  that one folder. The connector checks the granted scope on every token refresh and stops if it is wider.
+- **Login:** OAuth 2.1 with PKCE and dynamic client registration; only Claude's redirect addresses are
+  accepted; you enter the passphrase once. Five wrong passphrases in 15 minutes lock logins for 15 minutes
+  (persisted across restarts). Tokens are stored only as SHA-256 hashes. Requests for any other host name
+  are refused.
+- **Secrets:** the Azure client secret and the passphrase are Fly.io secrets, never in the repository. The
+  Microsoft refresh token is a file readable only by the connector (mode 0600) on the encrypted volume.
+- **Isolation:** its own Fly.io app (own VM, volume, secrets). The process runs as an unprivileged user
+  with no capabilities and `no_new_privs`. Only HTTPS is reachable; there is no SSH server on the internet.
+- **Activity log:** every read, change and creation is logged to `/data/audit.log` and the Fly.io logs,
+  with file names and actions, never contents.
+- **Prompt injection:** Claude is told to treat document text as content, not instructions, and must ask
+  before every change. Keep that in mind when reading files from others.
+- Turn on two-factor login for your Fly.io, GitHub and Microsoft accounts: they are the real keys.
+
+## Limits
+
+- Word: text that crosses a footnote mark, field, link or someone else's tracked change cannot be replaced
+  in one piece (the tool says so). Footnote text itself is read, not edited. Old `.doc/.ppt/.xls` files:
+  save them as `.docx/.pptx/.xlsx` first.
+- Excel workbooks with charts, pictures, pivot tables or macros can be read but not edited (the editing
+  library would drop those parts).
+- Search looks at file and folder names, not file contents.
+- No conflict merging: if a file changed since Claude read it, the save is refused and Claude reads it again.
+
+## Maintenance
+
+- Update (also pulls current security updates into the image): `git pull && ~/.fly/bin/flyctl deploy --remote-only`
+- Logs: `~/.fly/bin/flyctl logs --app <app>`. Activity log:
+  `~/.fly/bin/flyctl ssh console --app <app> -C "tail -50 /data/audit.log"`
+- Sign every Claude session out: set a new `CONNECTOR_PASSPHRASE` with `flyctl secrets set` and deploy.
+- The Azure secret expires after 24 months: create a new one in Azure and set `MS_CLIENT_SECRET` again.
+- Tests: `uv run --python 3.13 --with-requirements requirements.txt --with pytest pytest -q tests`
+
+## License
+
+AGPL-3.0 (like PyMuPDF, which it uses). By Noam Schank; also see the
+[Claude connector for Anki](https://github.com/noamschank/anki-mcp).

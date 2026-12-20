@@ -1,0 +1,397 @@
+"""Local tests: document editing, login flow and tools against an in-memory fake OneDrive.
+
+Run: uv run --python 3.13 --with-requirements requirements.txt --with pytest pytest -q tests
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import sys
+import urllib.request
+from urllib.parse import parse_qs, urlencode, urlparse
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
+
+import docx  # noqa: E402
+from docx.oxml import OxmlElement  # noqa: E402
+from docx.oxml.ns import qn  # noqa: E402
+
+import office  # noqa: E402
+import server  # noqa: E402
+import tools as tools_mod  # noqa: E402
+from graph import GraphError, clean_path, item_url  # noqa: E402
+
+W = office.W
+
+
+# --------------------------------------------------------------------------- fixtures
+
+def make_docx() -> bytes:
+    d = docx.Document()
+    d.add_heading("Titel", level=1)
+    p = d.add_paragraph("Der Vertrag ist ")
+    p.add_run("nichtig").bold = True
+    p.add_run(" nach Art. 20 OR.")
+    # a footnote mark in the middle of the next paragraph (a barrier)
+    p2 = d.add_paragraph("Erster Teil")
+    r = OxmlElement("w:r")
+    ref = OxmlElement("w:footnoteReference")
+    ref.set(qn("w:id"), "1")
+    r.append(ref)
+    p2._p.append(r)
+    p2.add_run(" zweiter Teil.")
+    d.add_paragraph("Letzter Absatz.")
+    buf = io.BytesIO()
+    d.save(buf)
+    return buf.getvalue()
+
+
+def body_xml(data: bytes) -> str:
+    from lxml import etree
+    return etree.tostring(docx.Document(io.BytesIO(data)).element.body, encoding="unicode")
+
+
+def texts(data: bytes) -> list:
+    d = docx.Document(io.BytesIO(data))
+    return [office._para_text(p) for p in office._word_paragraphs(d)]
+
+
+# --------------------------------------------------------------------------- paths
+
+def test_clean_path_refuses_escape():
+    assert clean_path("/A/b.docx/") == "A/b.docx"
+    assert clean_path("") == ""
+    for bad in ("../x", "a/../b", "a//b", "a/./b", "x:y", 'a"b'):
+        with pytest.raises(ValueError):
+            clean_path(bad)
+    assert item_url("Ordner/Übung #1.docx") == "/me/drive/special/approot:/Ordner/%C3%9Cbung%20%231.docx:"
+    assert item_url("") == "/me/drive/special/approot"
+
+
+# --------------------------------------------------------------------------- Word
+
+def test_word_read_numbers_paragraphs():
+    res = office.word_read(make_docx())
+    assert "¶0 (Heading 1) Titel" in res["text"]
+    assert "¶1 Der Vertrag ist nichtig nach Art. 20 OR." in res["text"]
+    assert "[^1]" in res["text"]
+
+
+def test_direct_replace_across_runs_keeps_rest():
+    new, done = office.word_edit(make_docx(), [
+        {"op": "replace", "paragraph": 1, "find": "ist nichtig nach", "replace": "ist anfechtbar nach"}], "direct", "AM")
+    t = texts(new)
+    assert t[1] == "Der Vertrag ist anfechtbar nach Art. 20 OR."
+    assert "w:del" not in body_xml(new)
+
+
+def test_tracked_replace_makes_revisions():
+    new, _ = office.word_edit(make_docx(), [
+        {"op": "replace", "paragraph": 1, "find": "nichtig", "replace": "anfechtbar"}], "tracked", "Noam")
+    xml = body_xml(new)
+    assert "<w:del " in xml and "<w:ins " in xml and "w:delText" in xml and 'w:author="Noam"' in xml
+    # the deleted run kept its bold formatting, and the inserted one got it too
+    d = docx.Document(io.BytesIO(new))
+    p = office._word_paragraphs(d)[1]
+    ins_run = p.find(W + "ins").find(W + "r")
+    assert ins_run.find(W + "rPr").find(W + "b") is not None
+    # reading shows the accepted text and flags the change
+    res = office.word_read(new)
+    assert "Der Vertrag ist anfechtbar nach" in res["text"] and "has tracked changes" in res["text"]
+
+
+def test_replace_across_footnote_is_refused():
+    with pytest.raises(office.EditError, match="footnote"):
+        office.word_edit(make_docx(), [{"op": "replace", "paragraph": 2, "find": "Teil zweiter", "replace": "x"}],
+                         "direct", "AM")
+    # text before the footnote mark is fine, and the mark survives
+    new, _ = office.word_edit(make_docx(), [{"op": "replace", "paragraph": 2, "find": "Erster", "replace": "Ers."}],
+                              "direct", "AM")
+    assert texts(new)[2] == "Ers. Teil[^1] zweiter Teil."
+
+
+def test_not_found_and_ambiguous():
+    with pytest.raises(office.EditError, match="not found"):
+        office.word_edit(make_docx(), [{"op": "replace", "paragraph": 1, "find": "xyz", "replace": "a"}], "direct", "N")
+    with pytest.raises(office.EditError, match="2 times"):
+        office.word_edit(make_docx(), [{"op": "replace", "paragraph": 2, "find": "Teil", "replace": "a"}], "direct", "N")
+    with pytest.raises(office.EditError, match="mode"):
+        office.word_edit(make_docx(), [{"op": "delete_paragraph", "paragraph": 3}], "", "N")
+
+
+def test_insert_and_delete():
+    edits = [{"op": "insert_after", "paragraph": 1, "text": "Neu."},
+             {"op": "delete_paragraph", "paragraph": 3}]
+    new, _ = office.word_edit(make_docx(), edits, "direct", "N")
+    assert texts(new) == ["Titel", "Der Vertrag ist nichtig nach Art. 20 OR.", "Neu.",
+                          "Erster Teil[^1] zweiter Teil."]
+    new, _ = office.word_edit(make_docx(), edits, "tracked", "N")
+    xml = body_xml(new)
+    assert xml.count("<w:ins ") >= 2 and "Letzter Absatz." in xml and "w:delText" in xml
+    # deleting a paragraph with a footnote directly is refused; tracked is fine
+    with pytest.raises(office.EditError, match="footnotes"):
+        office.word_edit(make_docx(), [{"op": "delete_paragraph", "paragraph": 2}], "direct", "N")
+    office.word_edit(make_docx(), [{"op": "delete_paragraph", "paragraph": 2}], "tracked", "N")
+
+
+def test_insert_with_style_and_all_or_nothing():
+    new, _ = office.word_edit(make_docx(), [{"op": "insert_before", "paragraph": 1, "text": "Abschnitt",
+                                             "style": "Heading 2"}], "direct", "N")
+    assert "¶1 (Heading 2) Abschnitt" in office.word_read(new)["text"]
+    with pytest.raises(office.EditError, match="Edit 2"):
+        office.word_edit(make_docx(), [{"op": "replace", "paragraph": 1, "find": "Vertrag", "replace": "V"},
+                                       {"op": "replace", "paragraph": 99, "find": "a", "replace": "b"}], "direct", "N")
+
+
+def test_comments():
+    new, done = office.word_comment(make_docx(), [{"paragraph": 1, "anchor": "nichtig", "text": "Wirklich?"},
+                                                  {"paragraph": 3, "text": "Kürzen"}], "Anna Muster", "AM")
+    res = office.word_read(new)
+    assert {"author": "Anna Muster", "text": "Wirklich?"} in res["comments"]
+    assert len(res["comments"]) == 2
+    assert texts(new)[1] == "Der Vertrag ist nichtig nach Art. 20 OR."
+
+
+def test_word_new():
+    data = office.word_new("# Titel\nText\n- Punkt\n1. Eins")
+    t = office.word_read(data)["text"]
+    assert "(Heading 1) Titel" in t and "(List Bullet) Punkt" in t and "(List Number) Eins" in t
+
+
+# --------------------------------------------------------------------------- PowerPoint, Excel, PDF, text
+
+def test_pptx_roundtrip():
+    from pptx import Presentation
+    prs = Presentation()
+    s = prs.slides.add_slide(prs.slide_layouts[1])
+    s.shapes.title.text = "Grundrechte"
+    s.placeholders[1].text = "Art. 8 BV Rechtsgleichheit"
+    s.notes_slide.notes_text_frame.text = "Beispiel nennen"
+    buf = io.BytesIO()
+    prs.save(buf)
+    res = office.pptx_read(buf.getvalue())
+    assert "Grundrechte" in res["text"] and "[speaker notes] Beispiel nennen" in res["text"]
+    new, _ = office.pptx_edit(buf.getvalue(), [{"slide": 1, "find": "Art. 8 BV", "replace": "Art. 9 BV"}])
+    assert "Art. 9 BV Rechtsgleichheit" in office.pptx_read(new)["text"]
+    with pytest.raises(office.EditError):
+        office.pptx_edit(buf.getvalue(), [{"slide": 2, "find": "x", "replace": "y"}])
+
+
+def test_xlsx_roundtrip_and_guard():
+    data = office.xlsx_new([["Fach", "Note"], ["OR", 5.5]])
+    res = office.xlsx_read(data)
+    assert "2: OR | 5.5" in res["rows"]
+    new, done = office.xlsx_edit(data, [{"cell": "B2", "value": 6}, {"cell": "B3", "value": "=AVERAGE(B2:B2)"}])
+    assert "6" in office.xlsx_read(new)["rows"]
+    assert "=AVERAGE" in office.xlsx_read(new, formulas=True)["rows"]
+    # a workbook with a chart may not be edited
+    buf = io.BytesIO()
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(data)) as zin, zipfile.ZipFile(buf, "w") as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("xl/charts/chart1.xml", "<c/>")
+    with pytest.raises(office.EditError, match="charts"):
+        office.xlsx_edit(buf.getvalue(), [{"cell": "A1", "value": 1}])
+
+
+def test_pdf_text_and_images():
+    import pymupdf
+    doc = pymupdf.open()
+    for i in range(3):
+        doc.new_page().insert_text((72, 72), "Seite %d: Bundesgericht Erwägung" % (i + 1))
+    data = doc.tobytes()
+    res = office.pdf_text(data, 2, ocr="never")
+    assert res["pages"] == 3 and res["shown"] == "2-3" and "Seite 2" in res["text"] and "Seite 1" not in res["text"]
+    blocks, total = office.pdf_images(data, [1])
+    assert total == 3 and blocks[0]["type"] == "image" and base64.b64decode(blocks[0]["data"])[:4] == b"\x89PNG"
+
+
+def test_text_read():
+    res = office.text_read(("a" * (office.MAX_TEXT + 5)).encode())
+    assert "more" in res
+
+
+# --------------------------------------------------------------------------- fake OneDrive + full HTTP flow
+
+class FakeGraph:
+    def __init__(self):
+        self.files = {"Dummy/Test.docx": make_docx(), "Dummy/Notizen.md": "Hallo".encode()}
+        self.folders = {"", "Dummy"}
+        self.etag = {k: "e1" for k in self.files}
+        self.external_change = False
+
+    def connected(self):
+        return True
+
+    def _meta(self, p):
+        if p in self.folders:
+            return {"id": p, "name": p.rsplit("/", 1)[-1], "folder": {"childCount": 1}}
+        if p not in self.files:
+            raise GraphError(404, "itemNotFound", "nope")
+        return {"id": p, "name": p.rsplit("/", 1)[-1], "size": len(self.files[p]), "eTag": self.etag[p],
+                "file": {}, "lastModifiedDateTime": "2026-12-20T10:00:00Z"}
+
+    def item(self, path):
+        return self._meta(clean_path(path))
+
+    def children(self, path):
+        p = clean_path(path)
+        names = {k for k in list(self.files) + list(self.folders) if k and k.rpartition("/")[0] == p}
+        return [self._meta(n) for n in sorted(names)]
+
+    def walk(self, path=""):
+        for k in sorted(set(self.files) | (self.folders - {""})):
+            if k.startswith(clean_path(path)):
+                yield k, self._meta(k)
+
+    def download(self, path, meta=None):
+        p = clean_path(path)
+        return self.files[p], self._meta(p)
+
+    def upload(self, path, data, if_match=None, new=False):
+        p = clean_path(path)
+        if self.external_change:
+            raise GraphError(412, "preconditionFailed", "changed")
+        if new and p in self.files:
+            raise GraphError(409, "nameAlreadyExists", "exists")
+        if if_match and self.etag.get(p) != if_match:
+            raise GraphError(412, "preconditionFailed", "changed")
+        self.files[p] = data
+        self.etag[p] = "e%d" % (int(self.etag.get(p, "e0")[1:]) + 1)
+        return self._meta(p)
+
+    def create_folder(self, path):
+        self.folders.add(clean_path(path))
+        return {}
+
+
+@pytest.fixture()
+def live(tmp_path):
+    fake = FakeGraph()
+    audit = tools_mod.AuditLog(str(tmp_path / "audit.log"), lambda m: None)
+    t = tools_mod.Tools(fake, audit, "Anna Muster", "AM")
+    c = server.ConnectorServer(name="OneDrive", instructions=tools_mod.instructions("Apps/Test"), tools=tools_mod.TOOLS,
+                               call=t.call, state_path=str(tmp_path / "state.json"), port=0, bind="127.0.0.1",
+                               passphrase="correct-horse-battery-staple", log=lambda m: None)
+    c.start()
+    base = "http://127.0.0.1:%d" % c.httpd.server_address[1]
+    yield base, c, fake, audit, tmp_path
+    c.stop()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def http(method, url, data=None, headers=None, form=False):
+    body = None
+    h = dict(headers or {})
+    if data is not None:
+        body = urlencode(data).encode() if form else json.dumps(data).encode()
+        h["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
+    req = urllib.request.Request(url, data=body, method=method, headers=h)
+    opener = urllib.request.build_opener(NoRedirect)
+    try:
+        r = opener.open(req)
+        return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def connect(base, passphrase="correct-horse-battery-staple"):
+    st, _, b = http("POST", base + "/register", {"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+                                                 "token_endpoint_auth_method": "none"})
+    cid = json.loads(b)["client_id"]
+    verifier = "v" * 50
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    st, _, page = http("GET", base + "/authorize?" + urlencode({
+        "client_id": cid, "response_type": "code", "code_challenge": challenge, "code_challenge_method": "S256",
+        "state": "s1", "redirect_uri": "https://claude.ai/api/mcp/auth_callback"}))
+    req = page.decode().split('name="req" value="')[1].split('"')[0]
+    st, h, _ = http("POST", base + "/login", {"req": req, "passphrase": passphrase}, form=True)
+    if st != 302:
+        return None
+    code = parse_qs(urlparse(h["Location"]).query)["code"][0]
+    st, _, b = http("POST", base + "/token", {"grant_type": "authorization_code", "code": code, "client_id": cid,
+                                              "code_verifier": verifier}, form=True)
+    return json.loads(b)["access_token"]
+
+
+def rpc(base, token, method, params=None):
+    st, _, b = http("POST", base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+                    {"Authorization": "Bearer " + token})
+    assert st == 200, b
+    return json.loads(b)["result"]
+
+
+def call(base, token, name, **args):
+    res = rpc(base, token, "tools/call", {"name": name, "arguments": args})
+    return json.loads(res["content"][0]["text"]), res
+
+
+def test_mcp_requires_login(live):
+    base = live[0]
+    st, h, _ = http("POST", base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert st == 401 and "resource_metadata" in h["WWW-Authenticate"]
+    st, _, _ = http("GET", base + "/authorize", headers={"Host": "evil.example"})
+    assert st == 421
+
+
+def test_wrong_passphrase_locks_out(live):
+    base, c = live[0], live[1]
+    for _ in range(5):
+        assert connect(base, "wrong") is None
+    assert connect(base) is None  # locked even with the right one
+    assert len(json.load(open(c.state.path))["failures"]) == 5  # survives a restart
+
+
+def test_full_flow(live):
+    base, c, fake, audit, _ = live
+    token = connect(base)
+    init = rpc(base, token, "initialize", {"protocolVersion": "2025-06-18"})
+    assert "Direct change or tracked change?" in init["instructions"]
+    names = {t["name"] for t in rpc(base, token, "tools/list")["tools"]}
+    assert {"read_file", "edit_word", "comment_word", "create_file"} <= names and "delete_file" not in names
+
+    res, _ = call(base, token, "list_folder", path="Dummy")
+    assert [i["name"] for i in res["items"]] == ["Notizen.md", "Test.docx"]
+    res, _ = call(base, token, "search_files", query="test DUMMY")
+    assert res["results"][0]["path"] == "Dummy/Test.docx"
+    res, _ = call(base, token, "read_file", path="Dummy/Test.docx")
+    assert "¶1 Der Vertrag" in res["text"]
+
+    # edit_word without mode is refused by the tool itself
+    res, raw = call(base, token, "edit_word", path="Dummy/Test.docx",
+                    edits=[{"op": "replace", "paragraph": 1, "find": "nichtig", "replace": "gültig"}])
+    assert raw["isError"]
+    res, raw = call(base, token, "edit_word", path="Dummy/Test.docx", mode="tracked",
+                    edits=[{"op": "replace", "paragraph": 1, "find": "nichtig", "replace": "gültig"}])
+    assert not raw["isError"] and res["mode"] == "tracked"
+    assert "<w:ins " in body_xml(fake.files["Dummy/Test.docx"])
+
+    # someone else changed the file meanwhile: nothing is overwritten
+    fake.external_change = True
+    res, raw = call(base, token, "comment_word", path="Dummy/Test.docx", comments=[{"paragraph": 0, "text": "x"}])
+    assert raw["isError"] and "changed since it was read" in res["error"]
+    fake.external_change = False
+
+    res, raw = call(base, token, "create_file", path="Dummy/Test.docx", content="x")
+    assert raw["isError"] and "already exists" in res["error"]
+    res, raw = call(base, token, "create_file", path="Dummy/Neu.docx", content="# Hallo\nText")
+    assert not raw["isError"] and "Dummy/Neu.docx" in fake.files
+    res, raw = call(base, token, "read_file", path="../secret.txt")
+    assert raw["isError"]
+
+    log = [e["tool"] + ":" + e["path"] for e in audit.tail(50)]
+    assert "read_file:Dummy/Test.docx" in log and "edit_word:Dummy/Test.docx" in log
+    assert "Vertrag" not in open(audit.path).read()  # never document contents
+    assert oct(os.stat(audit.path).st_mode & 0o777) == "0o600"
+    assert oct(os.stat(c.state.path).st_mode & 0o777) == "0o600"

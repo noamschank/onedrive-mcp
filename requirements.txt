@@ -1,0 +1,22 @@
+et-xmlfile==2.0.0
+    # via openpyxl
+lxml==6.2.1
+    # via
+    #   python-docx
+    #   python-pptx
+openpyxl==3.1.5
+    # via -r /private/tmp/claude-501/s/838842360879/scratchpad/req.in
+pillow==13.0.0
+    # via python-pptx
+pymupdf==1.28.2
+    # via -r /private/tmp/claude-501/s/838842360879/scratchpad/req.in
+python-docx==1.2.0
+    # via -r /private/tmp/claude-501/s/838842360879/scratchpad/req.in
+python-pptx==1.0.2
+    # via -r /private/tmp/claude-501/s/838842360879/scratchpad/req.in
+typing-extensions==4.16.0
+    # via
+    #   python-docx
+    #   python-pptx
+xlsxwriter==3.3.7
+    # via python-pptx

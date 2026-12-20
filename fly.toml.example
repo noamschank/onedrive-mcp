@@ -1,0 +1,38 @@
+# Copy to fly.toml (setup.sh does this for you) and replace every CHANGE-ME.
+# Fly.io configuration. Secrets (set with `flyctl secrets set`, never in this file):
+#   MS_CLIENT_SECRET, CONNECTOR_PASSPHRASE
+app = 'CHANGE-ME'
+primary_region = 'fra'
+kill_signal = 'SIGINT'
+kill_timeout = '30s'
+
+[env]
+  DATA_DIR = '/data'
+  PORT = '8080'
+  PUBLIC_HOST = 'CHANGE-ME.fly.dev'
+  MS_CLIENT_ID = 'CHANGE-ME'
+  COMMENT_AUTHOR = 'Your Name'
+  COMMENT_INITIALS = 'YN'
+  APP_FOLDER = 'Apps/CHANGE-ME'
+
+[[mounts]]
+  source = 'onedrive_data'
+  destination = '/data'
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = 'stop'
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    grace_period = '20s'
+    interval = '60s'
+    method = 'GET'
+    path = '/health'
+    timeout = '5s'
+
+[[vm]]
+  size = 'shared-cpu-1x'
+  memory = '1gb'
