@@ -271,6 +271,29 @@ class FakeGraph:
         self.folders.add(clean_path(path))
         return {}
 
+    def approot(self):
+        return {"id": ""}
+
+    def move(self, meta, new_path):
+        src, dst = meta["id"], clean_path(new_path)
+        if self.etag.get(src, meta.get("eTag")) != meta.get("eTag"):
+            raise GraphError(412, "preconditionFailed", "changed")
+        if src in self.folders:
+            for k in [k for k in self.files if k.startswith(src + "/")]:
+                self.files[dst + k[len(src):]] = self.files.pop(k)
+                self.etag[dst + k[len(src):]] = self.etag.pop(k)
+            self.folders.discard(src)
+            self.folders.add(dst)
+        else:
+            self.files[dst] = self.files.pop(src)
+            self.etag[dst] = self.etag.pop(src)
+        return self._meta(dst)
+
+    def delete(self, meta):
+        if self.external_change:
+            raise GraphError(412, "preconditionFailed", "changed")
+        del self.files[meta["id"]]
+
 
 @pytest.fixture()
 def live(tmp_path):
@@ -359,7 +382,8 @@ def test_full_flow(live):
     init = rpc(base, token, "initialize", {"protocolVersion": "2025-06-18"})
     assert "Direct change or tracked change?" in init["instructions"]
     names = {t["name"] for t in rpc(base, token, "tools/list")["tools"]}
-    assert {"read_file", "edit_word", "comment_word", "create_file"} <= names and "delete_file" not in names
+    assert {"read_file", "edit_word", "comment_word", "create_file", "delete_file", "move_file"} <= names
+    assert "delete_folder" not in names
 
     res, _ = call(base, token, "list_folder", path="Dummy")
     assert [i["name"] for i in res["items"]] == ["Notizen.md", "Test.docx"]
@@ -557,3 +581,59 @@ def test_walk_lists_folders_in_parallel(tmp_path):
     paths = [p for p, _ in g.walk()]
     assert sorted(paths) == sorted(["A", "B", "x.pdf", "A/A1", "A/a.pdf", "B/b.docx", "A/A1/deep.md"])
     assert peak[0] >= 2  # A and B were listed at the same time
+
+
+def test_annotate_pdf(live):
+    import pymupdf
+    base, c, fake, audit, _ = live
+    fake.files["Dummy/Urteil.pdf"] = make_pdf(["Erwägung 3.1: Die Haftung entfällt mangels Kausal-\nzusammenhangs.",
+                                               "Seite zwei"])
+    fake.etag["Dummy/Urteil.pdf"] = "e1"
+    token = connect(base)
+    res, raw = call(base, token, "annotate_pdf", path="Dummy/Urteil.pdf", annotations=[
+        {"page": 1, "quote": "Die Haftung entfällt", "note": "Kernsatz", "color": "green"},
+        {"page": 2, "note": "Prüfen"}])
+    assert not raw["isError"] and len(res["changes"]) == 2
+    doc = pymupdf.open(stream=fake.files["Dummy/Urteil.pdf"], filetype="pdf")
+    p1, p2 = doc[0], doc[1]
+    a1, = list(p1.annots())
+    assert a1.type[1] == "Highlight" and a1.info["content"] == "Kernsatz" and a1.info["title"] == "Anna Muster"
+    assert [a.info["content"] for a in p2.annots()] == ["Prüfen"]
+    assert "Erwägung 3.1" in p1.get_text("text")  # the text itself is untouched
+    before = fake.files["Dummy/Urteil.pdf"]
+    res, raw = call(base, token, "annotate_pdf", path="Dummy/Urteil.pdf", annotations=[
+        {"page": 1, "quote": "Haftung"}, {"page": 1, "quote": "steht nicht da"}])
+    assert raw["isError"] and "not found on page 1" in res["error"] and fake.files["Dummy/Urteil.pdf"] == before
+    res, raw = call(base, token, "annotate_pdf", path="Dummy/Urteil.pdf", annotations=[{"page": 9, "note": "x"}])
+    assert raw["isError"] and "does not exist" in res["error"]
+    res, raw = call(base, token, "annotate_pdf", path="Dummy/Test.docx", annotations=[{"page": 1, "note": "x"}])
+    assert raw["isError"]
+
+
+def test_move_and_delete(live):
+    base, c, fake, audit, _ = live
+    token = connect(base)
+    res, raw = call(base, token, "move_file", path="Dummy/Notizen.md", new_path="Dummy/Notizen alt.md")
+    assert not raw["isError"] and "Dummy/Notizen alt.md" in fake.files and "Dummy/Notizen.md" not in fake.files
+    fake.files["Dummy/Andere.md"], fake.etag["Dummy/Andere.md"] = b"x", "e1"
+    res, raw = call(base, token, "move_file", path="Dummy/Notizen alt.md", new_path="Dummy/Andere.md")
+    assert raw["isError"] and "already exists" in res["error"] and fake.files["Dummy/Andere.md"] == b"x"
+    res, raw = call(base, token, "move_file", path="Dummy/Notizen alt.md", new_path="Dummy/Notizen.docx")
+    assert raw["isError"] and "file type" in res["error"]
+    res, raw = call(base, token, "move_file", path="Dummy/Notizen alt.md", new_path="Fehlt/Notizen.md")
+    assert raw["isError"] and "Not found" in res["error"]
+    fake.folders.add("Archiv")
+    res, raw = call(base, token, "move_file", path="Dummy", new_path="Archiv/Dummy")
+    assert not raw["isError"] and "Archiv/Dummy/Test.docx" in fake.files
+    res, raw = call(base, token, "move_file", path="Archiv", new_path="Archiv/Dummy/Archiv")
+    assert raw["isError"] and "into itself" in res["error"]
+
+    # delete: files only, and only with the exact name as confirmation
+    res, raw = call(base, token, "delete_file", path="Archiv/Dummy/Test.docx", confirm_name="test.docx")
+    assert raw["isError"] and "Archiv/Dummy/Test.docx" in fake.files
+    res, raw = call(base, token, "delete_file", path="Archiv/Dummy", confirm_name="Dummy")
+    assert raw["isError"] and "folder" in res["error"]
+    res, raw = call(base, token, "delete_file", path="Archiv/Dummy/Test.docx", confirm_name="Test.docx")
+    assert not raw["isError"] and "recycle bin" in res["note"] and "Archiv/Dummy/Test.docx" not in fake.files
+    log = [(e["tool"], e["action"], e["ok"]) for e in audit.tail(50)]
+    assert ("delete_file", "delete", True) in log and ("move_file", "move", True) in log

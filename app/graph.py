@@ -235,6 +235,26 @@ class Graph:
             result = json.loads(payload) if payload else {}
         return result
 
+    def _items_url(self, item_id: str) -> str:
+        return "/me/drive/items/" + quote(item_id, safe="")
+
+    def move(self, meta: dict, new_path: str) -> dict:
+        """Rename and/or move an item (meta from item()) to new_path inside the app folder. Fails if the
+        name is taken (never overwrites) or if the item changed since it was looked up (If-Match)."""
+        p = clean_path(new_path)
+        if not p:
+            raise ValueError("Missing new name")
+        parent, _, name = p.rpartition("/")
+        parent_id = (self.item(parent) if parent else self.approot())["id"]
+        headers = {"If-Match": meta["eTag"]} if meta.get("eTag") else {}
+        return self.request("PATCH", self._items_url(meta["id"]) + "?@microsoft.graph.conflictBehavior=fail",
+                            body={"name": name, "parentReference": {"id": parent_id}}, headers=headers)
+
+    def delete(self, meta: dict) -> None:
+        """Delete an item (meta from item()). In a personal OneDrive it goes to the recycle bin."""
+        headers = {"If-Match": meta["eTag"]} if meta.get("eTag") else {}
+        self.request("DELETE", self._items_url(meta["id"]), headers=headers)
+
     def create_folder(self, path: str) -> dict:
         p = clean_path(path)
         if not p:

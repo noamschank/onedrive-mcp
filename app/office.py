@@ -192,6 +192,92 @@ def pdf_images(data: bytes, pages: List[int], dpi: int = 110) -> Tuple[List[dict
     return blocks, doc.page_count
 
 
+PDF_COLORS = {"yellow": (1, 0.92, 0.23), "green": (0.55, 0.9, 0.45), "blue": (0.5, 0.75, 1), "pink": (1, 0.6, 0.8)}
+
+
+def pdf_annotate(data: bytes, annotations: List[dict], author: str) -> Tuple[bytes, List[str]]:
+    """Highlights (on a quoted passage, with an optional note) and margin notes. All or nothing.
+    Existing annotations and the rest of the PDF stay as they are."""
+    import pymupdf
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    if doc.needs_pass or doc.is_encrypted:
+        raise EditError("This PDF is password-protected; it can't be annotated here.")
+    done = []
+    for n, a in enumerate(annotations, 1):
+        page_no = int(a.get("page") or 0)
+        if not 1 <= page_no <= doc.page_count:
+            raise EditError("Annotation %d: page %d does not exist (the PDF has %d pages). Nothing was saved."
+                            % (n, page_no, doc.page_count))
+        page = doc[page_no - 1]
+        quote = (a.get("quote") or "").strip()
+        note = (a.get("note") or "").strip()
+        color = PDF_COLORS.get(a.get("color") or "yellow")
+        if color is None:
+            raise EditError("Annotation %d: color must be one of %s." % (n, ", ".join(PDF_COLORS)))
+        if not quote and not note:
+            raise EditError("Annotation %d: give a quote to highlight, a note, or both. Nothing was saved." % n)
+        if quote:
+            quads = _find_quote(page, quote)
+            if not quads:
+                hint = (" The page has no text layer (a scan): add a note without a quote instead."
+                        if len(page.get_text("text").strip()) < 25 else
+                        " Copy the words exactly as read_file shows them, or use a shorter quote.")
+                raise EditError("Annotation %d: the quote was not found on page %d.%s Nothing was saved."
+                                % (n, page_no, hint))
+            if len(quads) > 1:
+                raise EditError("Annotation %d: the quote occurs %d times on page %d; quote more words. Nothing "
+                                "was saved." % (n, len(quads), page_no))
+            annot = page.add_highlight_annot([pymupdf.Rect(r) for r in quads[0]])
+            annot.set_colors(stroke=color)
+            annot.set_info(title=author, content=note)
+            annot.update()
+            done.append("page %d: highlighted %r%s" % (page_no, quote[:60], " with note %r" % note[:60] if note else ""))
+        else:
+            r = page.rect
+            annot = page.add_text_annot(pymupdf.Point(r.x1 - 30, r.y0 + 30 + 24 * (len(page.annot_xrefs()) % 20)),
+                                        note, icon="Comment")
+            annot.set_colors(stroke=color)
+            annot.set_info(title=author, content=note)
+            annot.update()
+            done.append("page %d: note %r" % (page_no, note[:60]))
+    return doc.tobytes(garbage=1, deflate=True), done
+
+
+_EDGE_PUNCT = ".,;:!?»«\"'„“”‚‘’()[]{}"
+
+
+def _norm_word(w: str) -> str:
+    return w.strip(_EDGE_PUNCT).casefold()
+
+
+def _find_quote(page: Any, quote: str) -> List[List[Any]]:
+    """Each occurrence of quote on the page, as the list of word rectangles to highlight. Compares word
+    by word (case and edge punctuation ignored) and joins words hyphenated at a line end, so
+    "Kausal-|zusammenhangs" is found as "Kausalzusammenhangs"."""
+    raw = page.get_text("words", sort=True)  # (x0, y0, x1, y1, word, block, line, word_no)
+    words: List[Tuple[str, List[Any]]] = []
+    i = 0
+    while i < len(raw):
+        x0, y0, x1, y1, w, blk, ln, _ = raw[i]
+        rects = [(x0, y0, x1, y1)]
+        # a word ending in a hyphen at the end of its line continues on the next line
+        while (w.endswith(("-", "\u00ad")) and i + 1 < len(raw) and (raw[i + 1][5], raw[i + 1][6]) != (blk, ln)
+               and raw[i + 1][4][:1].islower()):
+            i += 1
+            w = w[:-1] + raw[i][4]
+            rects.append(tuple(raw[i][:4]))
+            blk, ln = raw[i][5], raw[i][6]
+        words.append((_norm_word(w), rects))
+        i += 1
+    want = [_norm_word(w) for w in quote.split()]
+    want = [w for w in want if w] or [quote.casefold()]
+    hits: List[List[Any]] = []
+    for start in range(len(words) - len(want) + 1):
+        if all(words[start + k][0] == want[k] for k in range(len(want))):
+            hits.append([r for _, rects in words[start:start + len(want)] for r in rects])
+    return hits
+
+
 # =========================================================================== Word
 
 def _open_docx(data: bytes) -> Any:

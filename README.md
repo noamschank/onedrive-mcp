@@ -10,11 +10,14 @@ you walk. Built for law students and lawyers who live in Word and PDF.
   Canaris write about teleological reduction?"), with page, paragraph or footnote and a snippet.
 - **Change Word documents:** directly or as **tracked changes**, and add **comments** under your name.
   Footnotes, citations, fields and formatting you do not touch stay as they were.
-- **More:** edit PowerPoint text and Excel cells, save new files and folders, show which files were
-  read or changed.
+- **Mark up PDFs:** highlight a passage and attach a note, or put a note in the margin. Saved into the
+  PDF, so every PDF viewer shows it.
+- **More:** edit PowerPoint text and Excel cells, save new files and folders, rename and move files,
+  delete single files, show which files were read or changed.
 - **Safe by design:** Claude can only reach **one folder** of your OneDrive, asks before every change
-  (for Word: "direct or tracked?"), never deletes, moves or overwrites, and refuses to save over a version
-  that changed elsewhere. OneDrive's version history is your undo.
+  (for Word: "direct or tracked?"), never overwrites, deletes only single files (never folders) after you
+  confirm, and refuses to save over a version that changed elsewhere. OneDrive's version history and
+  recycle bin (30 days) are your undo.
 
 ```
 Claude (phone, desktop, web) ──HTTPS──> your small server at Fly.io ──Microsoft Graph──> OneDrive: Apps/<your app>
@@ -35,8 +38,11 @@ connectors, and a Mac or Linux computer for the setup (about 30 minutes, once).
 | `pdf_page_images` | Show PDF pages as images (scans, handwriting, markings) |
 | `edit_word` | Replace text, insert or delete paragraphs; `mode`: `direct` or `tracked` |
 | `comment_word` | Add margin comments to words or paragraphs |
+| `annotate_pdf` | Highlight a quoted passage (with an optional note) or add a margin note on a PDF page |
 | `edit_powerpoint`, `edit_excel` | Replace slide text, set cell values |
 | `create_file`, `create_folder` | New .docx, .xlsx, .md, .txt, .csv; never overwrites |
+| `move_file` | Rename or move a file or folder inside the app folder; never overwrites, keeps the file type |
+| `delete_file` | Delete one file (never a folder); needs the file's exact name as confirmation; recycle bin keeps it 30 days |
 | `activity_log` | Which files were read or changed, and when |
 
 ## Setup
@@ -139,6 +145,8 @@ onedrive.com). Sharing links keep working after the move.
   save them as `.docx/.pptx/.xlsx` first.
 - Excel workbooks with charts, pictures, pivot tables or macros can be read but not edited (the editing
   library would drop those parts).
+- PDF highlights need a text layer. On scanned pages without one, `annotate_pdf` can add a margin note
+  but cannot highlight. Password-protected PDFs can't be annotated.
 - `search_files` looks at names; `search_text` and `find_in_file` look at the text. The first full-text
   search reads every document once (it answers after about 40 seconds with what it has and keeps reading
   in the background); later searches are quick. Scanned pages are read with OCR in the background, a few
