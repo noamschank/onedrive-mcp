@@ -177,18 +177,23 @@ class Graph:
         return out[:limit]
 
     def walk(self, path: str = "", max_items: int = 5000) -> Iterator[Tuple[str, dict]]:
-        """(relative path, item) for everything below path, breadth-first."""
-        queue, seen = [clean_path(path)], 0
-        while queue:
-            folder = queue.pop(0)
-            for it in self.children(folder):
-                rel = (folder + "/" if folder else "") + it["name"]
-                seen += 1
-                if seen > max_items:
-                    return
-                yield rel, it
-                if "folder" in it:
-                    queue.append(rel)
+        """(relative path, item) for everything below path, breadth-first. The folders of one level are
+        listed in parallel, since each listing is a round trip to Microsoft."""
+        from concurrent.futures import ThreadPoolExecutor
+        level, seen = [clean_path(path)], 0
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            while level:
+                listings = pool.map(lambda f: (f, self.children(f)), level)
+                level = []
+                for folder, items in listings:
+                    for it in items:
+                        rel = (folder + "/" if folder else "") + it["name"]
+                        seen += 1
+                        if seen > max_items:
+                            return
+                        yield rel, it
+                        if "folder" in it and it["folder"].get("childCount", 1):
+                            level.append(rel)
 
     def download(self, path: str, meta: Optional[dict] = None) -> Tuple[bytes, dict]:
         meta = meta or self.item(path)

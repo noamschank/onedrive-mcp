@@ -534,3 +534,26 @@ def test_transient_download_error_is_not_remembered():
         raise ValueError("File too large (100 MB)")
     ix2 = textindex.Indexer(idx, too_big, lambda m: None)
     assert "too large" in ix2.process("big.pdf", {"id": "b", "eTag": "e"})["error"]
+
+
+def test_walk_lists_folders_in_parallel(tmp_path):
+    import threading
+    import time as _t
+    from graph import Graph
+    tree = {"": ["A", "B", "x.pdf"], "A": ["A1", "a.pdf"], "B": ["b.docx"], "A/A1": ["deep.md"]}
+    active, peak, lock = [0], [0], threading.Lock()
+
+    def children(folder):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        _t.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return [{"name": n, **({"folder": {"childCount": 1}} if "." not in n else {"file": {}})} for n in tree[folder]]
+
+    g = Graph("id", "secret", "https://x/cb", str(tmp_path / "tok.json"))
+    g.children = children
+    paths = [p for p, _ in g.walk()]
+    assert sorted(paths) == sorted(["A", "B", "x.pdf", "A/A1", "A/a.pdf", "B/b.docx", "A/A1/deep.md"])
+    assert peak[0] >= 2  # A and B were listed at the same time
