@@ -143,6 +143,21 @@ onedrive.com). Sharing links keep working after the move.
 - The Azure secret expires after 24 months: create a new one in Azure and set `MS_CLIENT_SECRET` again.
 - Tests: `uv run --python 3.13 --with-requirements requirements.txt --with pytest pytest -q tests`
 
+### Deploy on every push (optional)
+
+The workflow `.github/workflows/deploy.yml` runs the tests on every push. On a push to `main` it then
+deploys to Fly.io, but only if the tests pass. That way you can change the connector without your computer,
+e.g. from a Claude Code session on your phone. It needs two repository secrets on your fork (GitHub →
+Settings → Secrets and variables → Actions), set once from the repository folder on your computer:
+
+```bash
+~/.fly/bin/flyctl tokens create deploy --app <app> | gh secret set FLY_API_TOKEN
+gh secret set FLY_TOML < fly.toml
+```
+
+`FLY_TOML` holds your local `fly.toml`, which stays out of the repository. After you change `fly.toml`,
+set the secret again. Without the two secrets, the deploy step fails and the tests still run.
+
 ## License
 
 AGPL-3.0 (like PyMuPDF, which it uses). By Noam Schank; also see the

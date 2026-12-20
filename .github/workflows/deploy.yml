@@ -1,0 +1,47 @@
+# Tests every push. On a push to main, deploys to Fly.io, but only if the tests pass.
+# Needs two repository secrets (Settings > Secrets and variables > Actions):
+#   FLY_API_TOKEN  a deploy token for your app:  flyctl tokens create deploy --app <your app>
+#   FLY_TOML       the whole content of your local fly.toml (kept secret, since this repo is public)
+name: Test and deploy
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt pytest
+      - run: pytest -q tests
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write fly.toml from the secret
+        env:
+          FLY_TOML: ${{ secrets.FLY_TOML }}
+        run: |
+          if [ -z "$FLY_TOML" ]; then echo "The FLY_TOML secret is missing."; exit 1; fi
+          printf '%s\n' "$FLY_TOML" > fly.toml
+          if grep -q "CHANGE-ME" fly.toml; then echo "fly.toml still contains CHANGE-ME."; exit 1; fi
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - run: flyctl deploy --remote-only --ha=false
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
