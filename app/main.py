@@ -107,7 +107,8 @@ def main() -> None:
                   os.path.join(data_dir, "ms_token.json"))
     audit = AuditLog(os.path.join(data_dir, "audit.log"), log)
     tools = Tools(graph, audit, os.environ.get("COMMENT_AUTHOR") or "Claude",
-                  os.environ.get("COMMENT_INITIALS") or "C")
+                  os.environ.get("COMMENT_INITIALS") or "C", index_path=os.path.join(data_dir, "textindex.sqlite"),
+                  log=log)
     connector = server.ConnectorServer(
         name=NAME, instructions=instructions(os.environ.get("APP_FOLDER") or "Apps/<app name>"), tools=TOOLS, call=tools.call,
         state_path=os.path.join(data_dir, "state.json"), port=port, passphrase=passphrase,

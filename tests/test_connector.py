@@ -395,3 +395,142 @@ def test_full_flow(live):
     assert "Vertrag" not in open(audit.path).read()  # never document contents
     assert oct(os.stat(audit.path).st_mode & 0o777) == "0o600"
     assert oct(os.stat(c.state.path).st_mode & 0o777) == "0o600"
+
+
+# --------------------------------------------------------------------------- full-text search
+
+import textindex  # noqa: E402
+
+
+def make_pdf(pages, labels=None, scanned=()):
+    import pymupdf
+    doc = pymupdf.open()
+    for i, text in enumerate(pages):
+        page = doc.new_page()
+        if i + 1 in scanned:  # an image and no text layer, like a scan
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), 0)
+            pix.clear_with(200)
+            page.insert_image(pymupdf.Rect(72, 72, 300, 300), pixmap=pix)
+        else:
+            page.insert_textbox(pymupdf.Rect(72, 72, 520, 760), text, fontsize=11)
+    if labels:
+        doc.set_page_labels(labels)
+    return doc.tobytes()
+
+
+def test_find_folds_case_accents_and_hyphenation():
+    units = [["page 1", textindex.clean("Die Lücke im Werk-\nvertragsrecht wird durch Analogie geschlossen.")],
+             ["page 2", textindex.clean("Keine LUECKE, aber eine Lücke und noch eine lücke.")]]
+    hits, total = textindex.find(units, "lucke")
+    assert total == 3 and [h["location"] for h in hits] == ["page 1", "page 2", "page 2"]
+    assert "»Lücke«" in hits[0]["snippet"] and "»lücke«" in hits[2]["snippet"]
+    hits, total = textindex.find(units, "Werkvertragsrecht")
+    assert total == 1 and "»Werkvertragsrecht«" in hits[0]["snippet"]
+    hits, total = textindex.find(units, "analogie lücke", match="all_words")
+    assert total == 1 and hits[0]["location"] == "page 1"
+    assert textindex.find(units, "Rechtsfolge")[1] == 0
+    with pytest.raises(ValueError):
+        textindex.find(units, "   ")
+
+
+def test_snippet_handles_sharp_s_and_long_text():
+    text = "a " * 200 + "die Straße ist gesperrt" + " b" * 200
+    hits, _ = textindex.find([["¶1", textindex.clean(text)]], "strasse")
+    s = hits[0]["snippet"]
+    assert "»Straße«" in s and s.startswith("…") and s.endswith("…") and len(s) < 260
+
+
+def test_units_for_word_footnotes_and_pdf_labels():
+    units = textindex.extract(".docx", make_docx())[0]
+    assert ["¶1", "Der Vertrag ist nichtig nach Art. 20 OR."] in units
+    pdf = make_pdf(["Vorwort", "Erstes Kapitel über Lücken"], labels=[{"startpage": 1, "prefix": "", "style": "D",
+                                                                       "firstpagenum": 150}])
+    units, pending = textindex.extract(".pdf", pdf)
+    assert pending == [] and units[1][0] == "page 2 (printed 150)" and units[0][0] == "page 1"
+
+
+def test_find_in_file_and_search_text(live, monkeypatch):
+    base, c, fake, audit, _ = live
+    fake.files["Literatur/Canaris.pdf"] = make_pdf(
+        ["Einleitung", "Die teleologische Reduktion dient der Lücken-\nfeststellung.", "Register"])
+    fake.files["Literatur/Scan.pdf"] = make_pdf(["", "Text auf Seite zwei"], scanned=(1,))
+    fake.files["Dummy/Alt.doc"] = b"old"
+    fake.folders.add("Literatur")
+    for k in fake.files:
+        fake.etag.setdefault(k, "e1")
+    monkeypatch.setattr(textindex, "ocr_page", lambda data, n: "Gescannte teleologische Reduktion")
+    token = connect(base)
+    names = {t["name"] for t in rpc(base, token, "tools/list")["tools"]}
+    assert {"find_in_file", "search_text"} <= names
+
+    res, raw = call(base, token, "find_in_file", path="Literatur/Canaris.pdf", query="Luckenfeststellung")
+    assert not raw["isError"] and res["matches"] == 1 and res["hits"][0]["location"] == "page 2"
+    res, raw = call(base, token, "find_in_file", path="Dummy/Test.docx", query="nichtig")
+    assert res["matches"] == 1 and res["hits"][0]["location"] == "¶1"
+    res, raw = call(base, token, "find_in_file", path="Dummy/Alt.doc", query="x")
+    assert raw["isError"] and "Old .doc" in res["error"]
+    res, raw = call(base, token, "find_in_file", path="Literatur/Scan.pdf", query="teleologische Reduktion")
+    assert res["matches"] == 1 and res["hits"][0]["location"] == "page 1" and "not_searched_yet" not in res
+
+    res, raw = call(base, token, "search_text", query="teleologische Reduktion")
+    assert not raw["isError"] and [r["path"] for r in res["results"]] == ["Literatur/Canaris.pdf",
+                                                                          "Literatur/Scan.pdf"]
+    res, _ = call(base, token, "search_text", query="nichtig", path="Dummy")
+    assert [r["path"] for r in res["results"]] == ["Dummy/Test.docx"] and res["files_searched"] == 2
+
+    # a changed file is read again; a deleted one is forgotten after a full search
+    fake.files["Dummy/Notizen.md"] = "Neu: teleologische Reduktion".encode()
+    fake.etag["Dummy/Notizen.md"] = "e2"
+    del fake.files["Literatur/Scan.pdf"]
+    res, _ = call(base, token, "search_text", query="teleologische Reduktion")
+    assert sorted(r["path"] for r in res["results"]) == ["Dummy/Notizen.md", "Literatur/Canaris.pdf"]
+    assert c is not None and audit.tail(1)
+
+    log = open(audit.path).read()
+    assert "query=" in log and "Lücken" not in log.replace("query='Luckenfeststellung'", "")
+    assert '"tool": "indexer"' in log
+
+
+def test_scanned_pages_are_ocred_in_background(monkeypatch):
+    calls = []
+
+    def slow_ocr(data, n):
+        calls.append(n)
+        return "Seite %d gescannt" % n
+
+    monkeypatch.setattr(textindex, "ocr_page", slow_ocr)
+    pdf = make_pdf(["", "", "Text"], scanned=(1, 2))
+    idx = textindex.TextIndex()
+    ix = textindex.Indexer(idx, lambda p, m: pdf, lambda m: None)
+    meta = {"id": "x", "cTag": "c1"}
+    entry = ix.process("a.pdf", meta, ocr=False)
+    assert entry["pending"] == [1, 2] and entry["units"][0][1] is None
+    ix.enqueue("a.pdf", meta)
+    import time as _t
+    deadline = _t.time() + 10
+    while _t.time() < deadline and idx.get("x", "c1")["pending"]:
+        _t.sleep(0.05)
+    entry = idx.get("x", "c1")
+    assert entry["pending"] == [] and entry["units"][1][1] == "Seite 2 gescannt" and calls == [1, 2]
+
+
+def test_transient_download_error_is_not_remembered():
+    idx = textindex.TextIndex()
+    state = {"fail": True}
+
+    def download(path, meta):
+        if state["fail"]:
+            raise GraphError(503, "serviceNotAvailable", "busy")
+        return "hallo welt".encode()
+
+    ix = textindex.Indexer(idx, download, lambda m: None)
+    with pytest.raises(GraphError):
+        ix.process("n.txt", {"id": "n", "eTag": "e"})
+    assert idx.get("n", "e") is None
+    state["fail"] = False
+    assert ix.process("n.txt", {"id": "n", "eTag": "e"})["units"] == [["line 1", "hallo welt"]]
+
+    def too_big(path, meta):
+        raise ValueError("File too large (100 MB)")
+    ix2 = textindex.Indexer(idx, too_big, lambda m: None)
+    assert "too large" in ix2.process("big.pdf", {"id": "b", "eTag": "e"})["error"]

@@ -14,6 +14,7 @@ from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import office
+import textindex
 from graph import Graph, GraphError, NotConnected, clean_path
 
 INSTRUCTIONS_TEMPLATE = """\
@@ -22,6 +23,13 @@ language. Keep it short; in voice, no formatting, and read lists as flowing spee
 
 Scope: only the connector's app folder in OneDrive ({folder}). All paths are relative to it,
 e.g. "Seminar/Draft.docx". Find files with list_folder and search_files; never guess a path.
+
+To find where something is said, search instead of reading page by page: find_in_file is Ctrl+F in one
+document, search_text searches the text of all documents (or of one folder). Both ignore case, accents and
+line breaks. A result may say that some files or scanned pages are not searchable yet; they are being
+read in the background, so say so and offer to search again in a minute.
+PDF page numbers count the PDF's pages. A book's printed page numbers often differ: before you cite a
+page, check the number printed in the page's header, and say which one you mean.
 
 Reading is free: read_file handles PDF, Word, PowerPoint, Excel and text files. Long files come in parts
 ("more" says how to continue). Scanned PDF pages are read with OCR automatically; if the text looks
@@ -69,6 +77,23 @@ TOOLS = [
     _tool("search_files", "Find files and folders whose name or path contains all the given words "
                           "(case and accents ignored). Read-only.",
           {"query": {"type": "string"}, "path": {**_PATH, "description": "Only search below this folder", "default": ""}},
+          ["query"]),
+    _tool("find_in_file", "Ctrl+F in one document (PDF, Word incl. footnotes, PowerPoint, Excel, text): every place "
+                          "where the words occur, with page (PDF), ¶ or footnote (Word), slide or row, and a snippet. "
+                          "Case, accents and line breaks are ignored. Read-only.",
+          {"path": _PATH, "query": {"type": "string", "description": "Word or phrase to find"},
+           "match": {"type": "string", "enum": ["phrase", "all_words"], "default": "phrase",
+                     "description": "phrase: the exact words in this order (default); all_words: all words on the "
+                                    "same page or in the same paragraph, in any order"}},
+          ["path", "query"]),
+    _tool("search_text", "Search the TEXT of all documents in the app folder (or below one folder): which files "
+                         "contain the words, where, with snippets. Use it to find a quote, a name or a topic when "
+                         "you don't know the file. Read-only.",
+          {"query": {"type": "string", "description": "Word or phrase to find"},
+           "path": {**_PATH, "description": "Only search below this folder (default: everything)", "default": ""},
+           "match": {"type": "string", "enum": ["phrase", "all_words"], "default": "phrase",
+                     "description": "phrase: the exact words in this order (default); all_words: all words on the "
+                                    "same page or in the same paragraph"}},
           ["query"]),
     _tool("read_file", "Read a PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx) or text file. Word paragraphs "
                        "come numbered (¶n) for edit_word and comment_word; footnotes and comments are listed at the "
@@ -135,6 +160,23 @@ TOOLS = [
 ]
 
 
+WALK_SECONDS = 15    # listing folders
+FIND_SECONDS = 35    # find_in_file: reading and OCR before it answers
+SEARCH_SECONDS = 40  # search_text: walking plus reading new files before it answers (Claude waits ~60 s)
+
+
+def _ranges(pages: List[int]) -> str:
+    """[3, 4, 5, 9] -> '3-5, 9'"""
+    out, i = [], 0
+    while i < len(pages):
+        j = i
+        while j + 1 < len(pages) and pages[j + 1] == pages[j] + 1:
+            j += 1
+        out.append(str(pages[i]) if i == j else "%d-%d" % (pages[i], pages[j]))
+        i = j + 1
+    return ", ".join(out)
+
+
 def _fold(s: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", s.casefold()) if not unicodedata.combining(c))
 
@@ -168,16 +210,20 @@ class AuditLog:
 
 
 class Tools:
-    def __init__(self, graph: Graph, audit: AuditLog, author: str, initials: str):
+    def __init__(self, graph: Graph, audit: AuditLog, author: str, initials: str, index_path: str = ":memory:",
+                 log: Callable[[str], None] = lambda m: None):
         self.g, self.audit, self.author, self.initials = graph, audit, author, initials
         self.cache: "OrderedDict[Tuple[str, str], bytes]" = OrderedDict()
         self.cache_lock = threading.Lock()
+        self.index = textindex.TextIndex(index_path)
+        self.indexer = textindex.Indexer(self.index, self._index_download, log)
 
     # ---- entry point used by the MCP server
     def call(self, name: str, args: dict) -> Any:
         fn = getattr(self, "t_" + name)
         path = str(args.get("path") or "")
         action = {"list_folder": "list", "search_files": "search", "read_file": "read", "pdf_page_images": "read",
+                  "find_in_file": "search", "search_text": "search",
                   "activity_log": "log", "create_file": "create", "create_folder": "create"}.get(name, "change")
         try:
             result = fn(**args)
@@ -195,7 +241,7 @@ class Tools:
             detail = ""
             if isinstance(result, dict) and result.get("changes"):
                 detail = "; ".join(result["changes"])[:300] if action == "change" else ""
-            if name == "search_files":
+            if name in ("search_files", "find_in_file", "search_text"):
                 detail = "query=%r" % args.get("query")
             self.audit.write(name, action, path, True, detail)
         return result
@@ -263,13 +309,116 @@ class Tools:
         if not words:
             raise ValueError("Empty search")
         hits = []
+        deadline = time.time() + WALK_SECONDS
+        complete = True
         for rel, it in self.g.walk(path):
             if all(w in _fold(rel) for w in words):
                 hits.append({"path": rel, "type": "folder" if "folder" in it else "file",
                              "modified": (it.get("lastModifiedDateTime") or "")[:10]})
                 if len(hits) >= 50:
                     break
-        return {"query": query, "count": len(hits), "results": hits}
+            if time.time() > deadline:
+                complete = False
+                break
+        res = {"query": query, "count": len(hits), "results": hits}
+        if not complete:
+            res["note"] = "Stopped early: the folder is large and OneDrive was slow. Search in a subfolder (path)."
+        return res
+
+    # ---- full-text search
+    def _index_download(self, path: str, meta: dict) -> bytes:
+        # A fresh item lookup: folder listings carry no pre-authenticated download address.
+        data, _ = self.g.download(path, None if "@microsoft.graph.downloadUrl" not in meta else meta)
+        self.audit.write("indexer", "read", path, True, "text for search")
+        return data
+
+    def _searchable(self, path: str) -> None:
+        ext = self._ext(path)
+        if ext in (".doc", ".ppt", ".xls"):
+            raise ValueError("Old %s format: it can't be searched here. Save it as %sx in Office first." % (ext, ext))
+        if ext not in textindex.SEARCHABLE:
+            raise ValueError("Can't search %s files; supported: PDF, Word, PowerPoint, Excel, text." % (ext or "these"))
+
+    def t_find_in_file(self, path: str, query: str, match: str = "phrase") -> dict:
+        self._searchable(path)
+        if match not in ("phrase", "all_words"):
+            raise ValueError("match must be 'phrase' or 'all_words'")
+        meta = self.g.item(path)
+        if "folder" in meta:
+            raise ValueError("%s is a folder; use search_text with path=%r." % (path, path))
+        deadline = time.time() + FIND_SECONDS
+        entry = self.indexer.process(path, meta, ocr=True, deadline=deadline)
+        if entry is None:
+            raise ValueError("The file is being read in the background right now. Try again in a moment.")
+        if entry["error"]:
+            raise ValueError("Couldn't read %s: %s" % (clean_path(path), entry["error"]))
+        hits, total = textindex.find(entry["units"], query, match)
+        res: Dict[str, Any] = {"file": clean_path(path), "query": query, "matches": total, "hits": hits}
+        if total > len(hits):
+            res["more"] = "Only the first %d of %d matches are shown; use a longer phrase." % (len(hits), total)
+        if entry["pending"]:
+            self.indexer.enqueue(path, meta)
+            res["not_searched_yet"] = _ranges(entry["pending"])
+            res["note"] = ("%d scanned pages have no text yet (%s). They are being read with OCR in the background; "
+                           "search again in a minute or two." % (len(entry["pending"]), res["not_searched_yet"]))
+        if not total and not entry["pending"]:
+            res["note"] = "Not found. Try one distinctive word, or match='all_words'."
+        return res
+
+    def t_search_text(self, query: str, path: str = "", match: str = "phrase") -> dict:
+        if match not in ("phrase", "all_words"):
+            raise ValueError("match must be 'phrase' or 'all_words'")
+        textindex.find([["x", "x"]], query, match)  # refuses an empty query before any work
+        start = time.time()
+        files: List[Tuple[str, dict]] = []
+        complete = True
+        for rel, it in self.g.walk(path):
+            if "folder" not in it and self._ext(rel) in textindex.SEARCHABLE:
+                files.append((rel, it))
+            if time.time() - start > WALK_SECONDS:
+                complete = False
+                break
+        if complete and not clean_path(path):
+            self.index.prune({it.get("id", "") for _, it in files})
+        missing = [(rel, it) for rel, it in files
+                   if self.index.get(it.get("id", ""), textindex.version_of(it)) is None]
+        for rel, it in missing:
+            self.indexer.enqueue(rel, it)
+        if missing:
+            self.indexer.wait_for_text([it for _, it in missing], start + SEARCH_SECONDS)
+        results, unread, scanning, failed = [], [], 0, []
+        for rel, it in files:
+            entry = self.index.get(it.get("id", ""), textindex.version_of(it))
+            if entry is None:
+                unread.append(rel)
+                continue
+            if entry["error"]:
+                failed.append("%s (%s)" % (rel, entry["error"][:80]))
+                continue
+            if entry["pending"]:
+                scanning += 1
+                self.indexer.enqueue(rel, it)
+            hits, total = textindex.find(entry["units"], query, match, limit=3)
+            if total:
+                results.append({"path": rel, "matches": total, "hits": hits})
+        results.sort(key=lambda r: -r["matches"])
+        res: Dict[str, Any] = {"query": query, "files_searched": len(files) - len(unread) - len(failed),
+                               "files_with_matches": len(results), "results": results[:25]}
+        if len(results) > 25:
+            res["more"] = "%d more files match; narrow the search with path or a longer phrase." % (len(results) - 25)
+        notes = []
+        if unread:
+            notes.append("%d files are still being read for the first time (e.g. %s); search again in a minute."
+                         % (len(unread), ", ".join(unread[:3])))
+        if scanning:
+            notes.append("%d files have scanned pages still being read with OCR." % scanning)
+        if failed:
+            notes.append("Couldn't read: %s." % "; ".join(failed[:5]))
+        if not complete:
+            notes.append("The folder walk stopped early; search in a subfolder (path) to cover everything.")
+        if notes:
+            res["note"] = " ".join(notes)
+        return res
 
     def t_read_file(self, path: str, start: Optional[int] = None, ocr: str = "auto", sheet: Optional[str] = None,
                     cell_range: Optional[str] = None, formulas: bool = False) -> dict:

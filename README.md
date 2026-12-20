@@ -6,6 +6,8 @@ you walk. Built for law students and lawyers who live in Word and PDF.
 
 - **Read:** PDF (with OCR for scanned pages in German, French and English), Word (numbered paragraphs,
   footnotes, comments), PowerPoint (with speaker notes), Excel, plain text.
+- **Search the text:** Ctrl+F in one document, or one search across all your documents ("where does
+  Canaris write about teleological reduction?"), with page, paragraph or footnote and a snippet.
 - **Change Word documents:** directly or as **tracked changes**, and add **comments** under your name.
   Footnotes, citations, fields and formatting you do not touch stay as they were.
 - **More:** edit PowerPoint text and Excel cells, save new files and folders, show which files were
@@ -27,6 +29,8 @@ connectors, and a Mac or Linux computer for the setup (about 30 minutes, once).
 | Tool | What it does |
 |---|---|
 | `list_folder`, `search_files` | Browse and find files by name |
+| `find_in_file` | Ctrl+F in one document: every match with page (PDF, plus the printed page if the PDF has page labels), ¶ or footnote (Word), slide or row |
+| `search_text` | Search the text of all documents (or one folder): which files match, where, with snippets |
 | `read_file` | Read PDF, Word, PowerPoint, Excel, text (long files in parts) |
 | `pdf_page_images` | Show PDF pages as images (scans, handwriting, markings) |
 | `edit_word` | Replace text, insert or delete paragraphs; `mode`: `direct` or `tracked` |
@@ -119,7 +123,11 @@ onedrive.com). Sharing links keep working after the move.
 - **Isolation:** its own Fly.io app (own VM, volume, secrets). The process runs as an unprivileged user
   with no capabilities and `no_new_privs`. Only HTTPS is reachable; there is no SSH server on the internet.
 - **Activity log:** every read, change and creation is logged to `/data/audit.log` and the Fly.io logs,
-  with file names and actions, never contents.
+  with file names and actions, never contents. Search queries are logged (like file-name searches).
+- **Search index:** to make full-text search fast, the text extracted from your documents is kept in
+  `/data/textindex.sqlite` (mode 0600) on the encrypted volume, one entry per file version. Files removed
+  from the app folder are dropped from it at the next search of the whole folder. To clear it:
+  `flyctl ssh console --app <app> -C "rm /data/textindex.sqlite"`.
 - **Prompt injection:** Claude is told to treat document text as content, not instructions, and must ask
   before every change. Keep that in mind when reading files from others.
 - Turn on two-factor login for your Fly.io, GitHub and Microsoft accounts: they are the real keys.
@@ -131,7 +139,11 @@ onedrive.com). Sharing links keep working after the move.
   save them as `.docx/.pptx/.xlsx` first.
 - Excel workbooks with charts, pictures, pivot tables or macros can be read but not edited (the editing
   library would drop those parts).
-- Search looks at file and folder names, not file contents.
+- `search_files` looks at names; `search_text` and `find_in_file` look at the text. The first full-text
+  search reads every document once (it answers after about 40 seconds with what it has and keeps reading
+  in the background); later searches are quick. Scanned pages are read with OCR in the background, a few
+  seconds per page, so a long scan becomes searchable over some minutes. Files over 60 MB are not read.
+- Matching ignores case, accents and line breaks, and joins words split by a hyphen at a line end.
 - No conflict merging: if a file changed since Claude read it, the save is refused and Claude reads it again.
 
 ## Maintenance

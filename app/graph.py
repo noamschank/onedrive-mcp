@@ -168,7 +168,7 @@ class Graph:
         return self.request("GET", item_url(path))
 
     def children(self, path: str, limit: int = 500) -> List[dict]:
-        url = item_url(path) + "/children?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,eTag"
+        url = item_url(path) + "/children?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,eTag,cTag"
         out: List[dict] = []
         while url and len(out) < limit:
             page = self.request("GET", url)
