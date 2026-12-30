@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import io
+import json
 import re
 import subprocess
 import zipfile
@@ -357,10 +358,33 @@ def _note_page(notes: List[str], first: int, budget: int) -> Dict[str, Any]:
     return res
 
 
-def word_read(data: bytes, start: int = 0, footnotes_start: Optional[int] = None) -> Dict[str, Any]:
+def _review_page(ctx: Any, first: int, budget: int) -> Dict[str, Any]:
+    """Tracked changes from number `first` on, and all comments."""
+    import wordreview
+    found = [c.as_dict(n) for n, c in enumerate(wordreview.changes(ctx), 1)]
+    if found and not 1 <= first <= len(found):
+        raise EditError("review_start must be between 1 and %d." % len(found))
+    res: Dict[str, Any] = {}
+    if found:
+        shown, cut = _clip([json.dumps(c, ensure_ascii=False) for c in found[first - 1:]], budget)
+        res["tracked_changes"] = found[first - 1:first - 1 + len(shown)]
+        res["tracked_changes_total"] = len(found)
+        if cut:
+            res["more_tracked_changes"] = "Continue with review_start=%d." % (first + len(shown))
+    comments = wordreview.comments(ctx)
+    if comments:
+        res["comments"] = comments[:200]
+    return res
+
+
+def word_read(data: bytes, start: int = 0, footnotes_start: Optional[int] = None,
+              review_start: Optional[int] = None) -> Dict[str, Any]:
     import wordedit
     doc = _open_docx(data)
     paras = _word_paragraphs(doc)
+    if review_start is not None:
+        res = _review_page(wordedit.Ctx(doc, "direct", ""), review_start, MAX_TEXT)
+        return {"paragraphs": len(paras), **(res or {"note": "No tracked changes and no comments."})}
     notes = _footnotes(doc)
     if footnotes_start is not None:
         if notes and not 1 <= footnotes_start <= len(notes):
@@ -394,12 +418,11 @@ def word_read(data: bytes, start: int = 0, footnotes_start: Optional[int] = None
         res["more"] = "Continue with start=%d." % (last + 1)
     elif notes:
         res.update(_note_page(notes, 1, MAX_TEXT // 2))
-    try:
-        comments = [{"author": c.author, "text": c.text} for c in doc.comments]
-        if comments:
-            res["comments"] = comments[:100]
-    except Exception:
-        pass
+    if cut:
+        if doc.element.body.find(".//" + W + "commentReference") is not None or "has tracked changes" in res["text"]:
+            res["review"] = "Tracked changes and comments follow with the last part, or now with review_start=1."
+    else:
+        res.update(_review_page(wordedit.Ctx(doc, "direct", ""), 1, MAX_TEXT // 4))
     return res
 
 
@@ -472,31 +495,9 @@ def word_edit(data: bytes, edits: List[dict], mode: str, author: str, info: Opti
 
 
 def word_comment(data: bytes, comments: List[dict], author: str, initials: str) -> Tuple[bytes, List[str]]:
-    from docx.text.paragraph import Paragraph
-    from docx.text.run import Run
-    doc = _open_docx(data)
-    paras = _word_paragraphs(doc)
-    done = []
-    for n, c in enumerate(comments, 1):
-        i = c.get("paragraph")
-        if not isinstance(i, int) or not 0 <= i < len(paras):
-            raise EditError("Comment %d: paragraph %r does not exist. Nothing was saved." % (n, i))
-        if not (c.get("text") or "").strip():
-            raise EditError("Comment %d: empty comment text. Nothing was saved." % n)
-        p = paras[i]
-        try:
-            if c.get("anchor"):
-                runs = _isolate(p, WT, c["anchor"])
-            else:
-                runs = [r for r, t in _segments(p, WT) if r.tag == W + "r"]
-        except EditError as err:
-            raise EditError("Comment %d: %s Nothing was saved." % (n, err))
-        if not runs:
-            raise EditError("Comment %d: paragraph %d has no text to attach a comment to. Nothing was saved." % (n, i))
-        par = Paragraph(p, doc._body)
-        doc.add_comment((Run(runs[0], par), Run(runs[-1], par)), text=c["text"], author=author, initials=initials)
-        done.append("¶%d: comment on %r" % (i, c.get("anchor") or "the whole paragraph"))
-    return _save(doc), done
+    """Add, answer, resolve, reopen and delete comments; see wordreview.py."""
+    import wordreview
+    return wordreview.comment(data, comments, author, initials)
 
 
 def word_new(lines: str) -> bytes:

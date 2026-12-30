@@ -37,10 +37,12 @@ connectors, and a Mac or Linux computer for the setup (about 30 minutes, once).
 | `list_folder`, `search_files` | Browse and find files by name |
 | `find_in_file` | Ctrl+F in one document: every match with page (PDF, plus the printed page if the PDF has page labels), ¶ or footnote (Word), slide or row |
 | `search_text` | Search the text of all documents (or one folder): which files match, where, with snippets |
-| `read_file` | Read PDF, Word, PowerPoint, Excel, text (long files in parts) |
+| `read_file` | Read PDF, Word (with footnotes, tracked changes and comments), PowerPoint, Excel, text (long files in parts) |
 | `pdf_page_images` | Show PDF pages as images (scans, handwriting, markings) |
+| `review_changes` | Accept or reject tracked changes, single ones or all (also by author), footnotes included |
+| `replace_in_word` | Find and replace in the whole document with footnotes; always shows a preview of all hits first |
 | `edit_word` | Replace text (also around a footnote mark), format it, insert or delete paragraphs; change, insert, delete and move footnotes; `mode`: `direct` or `tracked` |
-| `comment_word` | Add margin comments to words or paragraphs |
+| `comment_word` | Add comments to words, paragraphs or footnotes (placed at the mark, because Word shows none inside footnotes); answer, resolve, reopen, delete |
 | `annotate_pdf` | Highlight a quoted passage (with an optional note) or add a margin note on a PDF page |
 | `edit_powerpoint`, `edit_excel` | Replace slide text, set cell values |
 | `create_upload_link` | Save any finished file (PDF, image, Word, ...) unchanged, up to 10 MB: a one-time link to which Claude sends the file from its code workspace; never overwrites |
@@ -166,7 +168,7 @@ onedrive.com). Sharing links keep working after the move.
   in the background); later searches are quick. Scanned pages are read with OCR in the background, a few
   seconds per page, so a long scan becomes searchable over some minutes. Files over 60 MB are not read.
 - Matching ignores case, accents and line breaks, and joins words split by a hyphen at a line end.
-- No conflict merging: `read_file` returns a `version`, `edit_word` needs it back. If the file changed since Claude
+- No conflict merging: `read_file` returns a `version`; the Word tools need it back. If the file changed since Claude
   read it, the save is refused and Claude reads it again.
 - OneDrive names can't contain `?`. The OneDrive app on a Mac stores such a name with `&#x3f;` instead; the connector
   accepts and shows `?`.

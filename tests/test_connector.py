@@ -154,7 +154,8 @@ def test_comments():
     new, done = office.word_comment(make_docx(), [{"paragraph": 1, "anchor": "nichtig", "text": "Wirklich?"},
                                                   {"paragraph": 3, "text": "Kürzen"}], "Anna Muster", "AM")
     res = office.word_read(new)
-    assert {"author": "Anna Muster", "text": "Wirklich?"} in res["comments"]
+    assert ("Anna Muster", "Wirklich?", "nichtig", "¶1") in [(c["author"], c["text"], c["anchor"], c["where"])
+                                                            for c in res["comments"]]
     assert len(res["comments"]) == 2
     assert texts(new)[1] == "Der Vertrag ist nichtig nach Art. 20 OR."
 
@@ -406,7 +407,7 @@ def test_full_flow(live):
 
     # someone else changed the file meanwhile: nothing is overwritten
     fake.external_change = True
-    res, raw = call(base, token, "comment_word", path="Dummy/Test.docx", comments=[{"paragraph": 0, "text": "x"}])
+    res, raw = call(base, token, "comment_word", path="Dummy/Test.docx", version=res["version"], comments=[{"paragraph": 0, "text": "x"}])
     assert raw["isError"] and "changed since it was read" in res["error"]
     fake.external_change = False
 

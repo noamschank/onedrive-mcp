@@ -551,6 +551,10 @@ def _diff(old: str, new: str) -> List[Tuple[int, int, int, int, bool]]:
 
 def replace_text(ctx: Ctx, p: Any, find: str, new: str) -> None:
     start, end = locate(ctx, p, find)
+    replace_at(ctx, p, start, end, new)
+
+
+def replace_at(ctx: Ctx, p: Any, start: int, end: int, new: str) -> None:
     plain, flags, marked = parse_markup(new)
     segs = _between(ctx, p, start, end)
     if any(s.kind == "x" for s in segs):
@@ -1082,8 +1086,12 @@ def _accepted(refs: List[Any]) -> Dict[str, int]:
     return {r.get(W + "id"): n for n, r in enumerate(live, 1)}
 
 
-def _stale_references(ctx: Ctx, before: Dict[str, int]) -> Optional[dict]:
-    after = _accepted(note_refs(ctx.doc))
+def _visible(refs: List[Any]) -> Dict[str, int]:
+    return {r.get(W + "id"): n for n, r in enumerate(refs, 1)}
+
+
+def _stale_references(ctx: Ctx, before: Dict[str, int], after: Optional[Dict[str, int]] = None) -> Optional[dict]:
+    after = _accepted(note_refs(ctx.doc)) if after is None else after
     if all(after.get(i) == n for i, n in before.items()):
         return None
     shown = {ctx.labels["footnote", i]: after.get(i) for i, n in before.items() if after.get(i) != n}
@@ -1196,12 +1204,18 @@ def _delete_paragraph(ctx: Ctx, p: Any) -> None:
     p.getparent().remove(p)
 
 
+def finish(ctx: Ctx) -> bytes:
+    from lxml import etree
+    if ctx.notes_changed and ctx.root is not None:
+        ctx.part._blob = etree.tostring(ctx.root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    return office._save(ctx.doc)
+
+
 def edit(data: bytes, edits: List[dict], mode: str, author: str, info: Optional[dict] = None) -> Tuple[bytes, List[str]]:
     if mode not in ("direct", "tracked"):
         raise EditError("mode must be 'direct' or 'tracked' (ask the user which one).")
     if not edits:
         raise EditError("No edits given.")
-    from lxml import etree
     doc = office._open_docx(data)
     ctx = Ctx(doc, mode, author)
     before = _accepted(ctx.refs)
@@ -1266,6 +1280,4 @@ def edit(data: bytes, edits: List[dict], mode: str, author: str, info: Optional[
         stale = _stale_references(ctx, before)
         if stale:
             info["check_references"] = stale
-    if ctx.notes_changed:
-        ctx.part._blob = etree.tostring(ctx.root, xml_declaration=True, encoding="UTF-8", standalone=True)
-    return office._save(doc), done
+    return finish(ctx), done
