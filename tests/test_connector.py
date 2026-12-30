@@ -25,6 +25,7 @@ from docx.oxml.ns import qn  # noqa: E402
 import office  # noqa: E402
 import server  # noqa: E402
 import tools as tools_mod  # noqa: E402
+import wordedit  # noqa: E402
 from graph import GraphError, clean_path, item_url  # noqa: E402
 
 W = office.W
@@ -59,7 +60,7 @@ def body_xml(data: bytes) -> str:
 
 def texts(data: bytes) -> list:
     d = docx.Document(io.BytesIO(data))
-    return [office._para_text(p) for p in office._word_paragraphs(d)]
+    return [office._para_text(p, wordedit.labels(d)) for p in office._word_paragraphs(d)]
 
 
 # --------------------------------------------------------------------------- paths
@@ -394,10 +395,11 @@ def test_full_flow(live):
     assert "¶1 Der Vertrag" in res["text"]
 
     # edit_word without mode is refused by the tool itself
-    res, raw = call(base, token, "edit_word", path="Dummy/Test.docx",
+    version = res["version"]
+    res, raw = call(base, token, "edit_word", path="Dummy/Test.docx", version=version,
                     edits=[{"op": "replace", "paragraph": 1, "find": "nichtig", "replace": "gültig"}])
     assert raw["isError"]
-    res, raw = call(base, token, "edit_word", path="Dummy/Test.docx", mode="tracked",
+    res, raw = call(base, token, "edit_word", path="Dummy/Test.docx", mode="tracked", version=version,
                     edits=[{"op": "replace", "paragraph": 1, "find": "nichtig", "replace": "gültig"}])
     assert not raw["isError"] and res["mode"] == "tracked"
     assert "<w:ins " in body_xml(fake.files["Dummy/Test.docx"])

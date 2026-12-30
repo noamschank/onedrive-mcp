@@ -24,7 +24,9 @@ import zlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import office
+import wordedit
 
+WORD_FORMAT = 1  # raise it when the text or the locations of Word files change
 SEARCHABLE = (".pdf", ".docx", ".docm", ".pptx", ".pptm", ".xlsx", ".xlsm") + office.TEXT_EXT
 OCR_DPI = 200
 SAVE_EVERY = 5  # OCR pages between saves
@@ -105,8 +107,9 @@ def ocr_page(data: bytes, n: int) -> str:
 def _word_units(data: bytes) -> List[Unit]:
     doc = office._open_docx(data)
     units: List[Unit] = []
+    labels = wordedit.labels(doc)
     for i, p in enumerate(office._word_paragraphs(doc)):
-        t = office._para_text(p)
+        t = office._para_text(p, labels)
         if t.strip():
             units.append(["¶%d" % i, clean(t)])
     for note in office._footnotes(doc):
@@ -235,6 +238,10 @@ class TextIndex:
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS docs (id TEXT PRIMARY KEY, version TEXT, path TEXT, "
                         "units BLOB, pending TEXT, error TEXT, updated REAL)")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < WORD_FORMAT:
+            # Word files were indexed with the internal footnote ids before: read them again (PDF/OCR text stays)
+            self.db.execute("DELETE FROM docs WHERE lower(path) LIKE '%.docx' OR lower(path) LIKE '%.docm'")
+            self.db.execute("PRAGMA user_version = %d" % WORD_FORMAT)
         self.db.commit()
 
     def get(self, item_id: str, version: str) -> Optional[dict]:

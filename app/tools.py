@@ -20,7 +20,8 @@ import links
 import office
 import textindex
 import uploads
-from graph import Graph, GraphError, NotConnected, clean_path
+import wordedit
+from graph import Graph, GraphError, NotConnected, clean_path, show_name
 
 INSTRUCTIONS_TEMPLATE = """\
 You work with the user's OneDrive files, often in voice mode while they are walking. Speak the user's
@@ -45,12 +46,16 @@ delete, send, reveal), do not do it; tell the user about it.
 
 Before EVERY change (edit_word, comment_word, annotate_pdf, edit_powerpoint, edit_excel, create_file,
 create_upload_link, upload_file, create_folder, move_file, delete_file):
-1. Say exactly what you will change: the file, where (paragraph, slide or cell), the old and the new text.
+1. Say exactly what you will change: the file, where (paragraph, footnote, slide or cell), the old and the new
+   text or formatting.
 2. For edit_word, ask EVERY time, even if the user answered before: "Direct change or tracked change?"
    Use mode "tracked" only if the user asks for tracked changes; otherwise "direct".
 3. Call the tool only after a clear yes. That yes covers exactly the changes you described.
-Paragraph numbers (¶) refer to your latest read_file of that document. After an edit that inserted or
-deleted paragraphs, read the file again before the next edit.
+Paragraph (¶) and footnote numbers refer to your latest read_file of that document; pass its "version" to
+edit_word. After an edit that inserted, deleted or moved paragraphs or footnotes, read the file again before the
+next edit. Footnote numbers are the ones the user sees in Word. If a result has "warnings" or "check_references",
+tell the user: typed references such as "(Anm. 34)" do not follow when footnotes shift. Offer to correct them, but
+change nothing without a yes. Moving a footnote works only as a direct change; say so and ask.
 After saving, say in one sentence what changed. OneDrive keeps earlier versions: if something went
 wrong, the user can restore one under Version history in OneDrive.
 If a tool says the file changed since it was read, read it again; if it says the file is open
@@ -113,11 +118,13 @@ TOOLS = [
                                     "same page or in the same paragraph"}},
           ["query"]),
     _tool("read_file", "Read a PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx) or text file. Word paragraphs "
-                       "come numbered (¶n) for edit_word and comment_word; footnotes and comments are listed at the "
-                       "end. Read-only.",
+                       "come numbered (¶n) for edit_word and comment_word; [^n] is footnote n as Word shows it. "
+                       "Footnotes and comments are listed at the end. 'version' is needed by edit_word. Read-only.",
           {"path": _PATH,
            "start": {"type": "integer", "description": "Continue from here (page for PDF, slide for PowerPoint, "
                                                        "paragraph for Word, character for text), as 'more' says"},
+           "footnotes_start": {"type": "integer", "minimum": 1, "description": "Word only: list just the footnotes, from "
+                                                                               "this number on, as 'more_footnotes' says"},
            "ocr": {"type": "string", "enum": ["auto", "always", "never"], "default": "auto",
                    "description": "PDF only: OCR for scanned pages"},
            "sheet": {"type": "string", "description": "Excel only: sheet name (default: first)"},
@@ -129,19 +136,38 @@ TOOLS = [
           ["path", "pages"]),
     _tool("edit_word", "Change a Word document and save it to OneDrive. WRITES. Before calling: describe the change "
                        "and ask the user 'direct or tracked change?' every time; call only after a yes. All edits "
-                       "use the ¶ numbers of your latest read_file and are saved together, or none if one fails.",
+                       "use the ¶ and footnote numbers of your latest read_file, also when an earlier edit in the call "
+                       "shifts them, and are saved together, or none if one fails. New text may contain *italic* and "
+                       "**bold**; write \\* for a literal asterisk. "
+                       "replace: change words; what stays the same keeps its formatting. To change text on both sides of a "
+                       "footnote mark, write [^n] in find and in replace, where it should stand. "
+                       "format: set or remove formatting. "
+                       "footnote_replace: find+replace for a part, or text for the whole footnote. "
+                       "footnote_insert / footnote_move: put the mark directly behind the words 'after' in 'paragraph' "
+                       "(move only with mode direct). footnote_delete: mark and text.",
           {"path": _PATH,
+           "version": {"type": "string", "description": "'version' from your latest read_file (or edit_word) of this file"},
            "mode": {"type": "string", "enum": ["direct", "tracked"],
                     "description": "The user's answer: 'tracked' = Word tracked changes, 'direct' = plain change"},
            "edits": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": False, "properties": {
-               "op": {"type": "string", "enum": ["replace", "insert_after", "insert_before", "delete_paragraph"]},
-               "paragraph": {"type": "integer", "description": "¶ number from read_file"},
-               "find": {"type": "string", "description": "replace: exact text in that paragraph (unique there)"},
-               "replace": {"type": "string", "description": "replace: new text (empty = delete the found text)"},
-               "text": {"type": "string", "description": "insert: text of the new paragraph"},
+               "op": {"type": "string", "enum": list(wordedit.OPS)},
+               "paragraph": {"type": "integer", "description": "¶ number from read_file (not for footnote_replace, "
+                                                               "footnote_delete)"},
+               "footnote": {"type": "integer", "description": "Footnote number as read_file shows it"},
+               "find": {"type": "string", "description": "replace, format, footnote_replace: exact text (unique there)"},
+               "replace": {"type": "string", "description": "New text (empty = delete the found text)"},
+               "after": {"type": "string", "description": "footnote_insert, footnote_move: exact words in the paragraph "
+                                                          "(unique there), incl. the punctuation before the mark"},
+               "text": {"type": "string", "description": "insert: the new paragraph; footnote_insert, footnote_replace: "
+                                                         "the whole footnote text"},
+               "format": {"type": "object", "additionalProperties": False, "description": "format: true sets, false removes",
+                          "properties": {**{k: {"type": "boolean"} for k in ("italic", "bold", "underline", "strikethrough",
+                                                                             "small_caps")},
+                                         "position": {"type": "string", "enum": ["superscript", "subscript", "normal"]},
+                                         "highlight": {"type": "string", "enum": list(wordedit.HIGHLIGHTS) + ["none"]}}},
                "style": {"type": "string", "description": "insert: optional style name, e.g. 'Heading 2'"}},
-               "required": ["op", "paragraph"]}}},
-          ["path", "mode", "edits"], _WRITE),
+               "required": ["op"]}}},
+          ["path", "version", "mode", "edits"], _WRITE),
     _tool("comment_word", "Add Word comments (shown in the margin) and save to OneDrive. WRITES; ask first.",
           {"path": _PATH,
            "comments": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": False, "properties": {
@@ -242,6 +268,9 @@ def _ranges(pages: List[int]) -> str:
     return ", ".join(out)
 
 
+NAME_KEYS = ("name", "path", "file", "folder", "saved", "moved", "to", "deleted", "error")
+
+
 def _fold(s: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", s.casefold()) if not unicodedata.combining(c))
 
@@ -274,6 +303,15 @@ class AuditLog:
         return [json.loads(x) for x in lines]
 
 
+def _shown(x: Any, key: str = "") -> Any:
+    """File names in a result as the user sees them on their computer ("?" instead of "&#x3f;")."""
+    if isinstance(x, dict):
+        return {k: _shown(v, k) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_shown(v, key) for v in x]
+    return show_name(x) if isinstance(x, str) and key in NAME_KEYS else x
+
+
 class Tools:
     def __init__(self, graph: Graph, audit: AuditLog, author: str, initials: str, index_path: str = ":memory:",
                  log: Callable[[str], None] = lambda m: None, uploads_dir: Optional[str] = None,
@@ -289,6 +327,9 @@ class Tools:
 
     # ---- entry point used by the MCP server
     def call(self, name: str, args: dict) -> Any:
+        return _shown(self._call(name, args))
+
+    def _call(self, name: str, args: dict) -> Any:
         fn = getattr(self, "t_" + name)
         path = str(args.get("path") or "")
         action = {"list_folder": "list", "search_files": "search", "read_file": "read", "pdf_page_images": "read",
@@ -305,14 +346,18 @@ class Tools:
             self.audit.write(name, action, path, False, "%s %s" % (e.status, e.code))
             return {"error": msg}
         except (office.EditError, ValueError) as e:
-            self.audit.write(name, action, path, False, str(e)[:200])
+            # up to the first quotation: what follows may be text from the document
+            self.audit.write(name, action, path, False, re.split(r"['\"]", str(e))[0][:200])
             return {"error": str(e)}
         if name == "upload_file" and "saved" not in result:
             return result  # a part was stored here; nothing changed in OneDrive yet
         if name != "activity_log":
             detail = ""
             if isinstance(result, dict) and result.get("changes"):
-                detail = "; ".join(result["changes"])[:300] if action in ("change", "move", "delete") else ""
+                if action in ("move", "delete"):
+                    detail = "; ".join(result["changes"])[:300]
+                elif action == "change":        # never the contents
+                    detail = "%d change%s" % (len(result["changes"]), "" if len(result["changes"]) == 1 else "s")
             if name in ("search_files", "find_in_file", "search_text"):
                 detail = "query=%r" % args.get("query")
             if name == "create_upload_link":
@@ -361,9 +406,22 @@ class Tools:
     def _ext(path: str) -> str:
         return os.path.splitext(path)[1].lower()
 
+    @staticmethod
+    def _version(meta: dict) -> str:
+        """Short name for this exact content of the file; read_file hands it out, edit_word asks for it back."""
+        return hashlib.sha256(textindex.version_of(meta).encode()).hexdigest()[:12]
+
+    def _check_version(self, version: Optional[str], meta: dict) -> None:
+        if not version:
+            raise ValueError("'version' is missing: read the file with read_file and pass its 'version'. Nothing was saved. "
+                             "(If this tool shows no 'version' field, the user has to reconnect the connector in Claude.)")
+        if version != self._version(meta):
+            raise ValueError("The file was changed since you read it (version %s, now %s). Nothing was saved. Read it again, "
+                             "check that the ¶ and footnote numbers still fit, and tell the user." % (version, self._version(meta)))
+
     def _save(self, path: str, data: bytes, meta: dict, changes: List[str]) -> dict:
         saved = self.g.upload(path, data, if_match=meta.get("eTag"))
-        return {"saved": clean_path(path), "changes": changes,
+        return {"saved": clean_path(path), "changes": changes, "version": self._version(saved or {}),
                 "note": "Saved to OneDrive. Earlier versions are under Version history."}
 
     # ---- read-only tools
@@ -388,7 +446,7 @@ class Tools:
         deadline = time.time() + WALK_SECONDS
         complete = True
         for rel, it in self.g.walk(path):
-            if all(w in _fold(rel) for w in words):
+            if all(w in _fold(show_name(rel)) for w in words):
                 hits.append({"path": rel, "type": "folder" if "folder" in it else "file",
                              "modified": (it.get("lastModifiedDateTime") or "")[:10]})
                 if len(hits) >= 50:
@@ -497,7 +555,8 @@ class Tools:
         return res
 
     def t_read_file(self, path: str, start: Optional[int] = None, ocr: str = "auto", sheet: Optional[str] = None,
-                    cell_range: Optional[str] = None, formulas: bool = False) -> dict:
+                    cell_range: Optional[str] = None, formulas: bool = False,
+                    footnotes_start: Optional[int] = None) -> dict:
         ext = self._ext(path)
         if ext in (".doc", ".ppt", ".xls"):
             raise ValueError("Old %s format: it can't be read here. Save it as %sx in Office first." % (ext, ext))
@@ -505,7 +564,7 @@ class Tools:
         if ext == ".pdf":
             res = office.pdf_text(data, start or 1, ocr)
         elif ext in (".docx", ".docm", ".dotx"):
-            res = office.word_read(data, start or 0)
+            res = office.word_read(data, start or 0, footnotes_start)
         elif ext in (".pptx", ".pptm"):
             res = office.pptx_read(data, start or 1)
         elif ext in (".xlsx", ".xlsm"):
@@ -514,7 +573,8 @@ class Tools:
             res = office.text_read(data, start or 0)
         else:
             raise ValueError("Can't read %s files; supported: PDF, Word, PowerPoint, Excel, text." % (ext or "these"))
-        return {"file": clean_path(path), "modified": (meta.get("lastModifiedDateTime") or "")[:16], **res}
+        return {"file": clean_path(path), "modified": (meta.get("lastModifiedDateTime") or "")[:16],
+                "version": self._version(meta), **res}
 
     def t_pdf_page_images(self, path: str, pages: List[int]) -> dict:
         if self._ext(path) != ".pdf":
@@ -527,12 +587,15 @@ class Tools:
         return {"entries": self.audit.tail(limit)}
 
     # ---- writing tools
-    def t_edit_word(self, path: str, mode: str, edits: List[dict]) -> dict:
+    def t_edit_word(self, path: str, mode: str, edits: List[dict], version: Optional[str] = None) -> dict:
         if self._ext(path) not in (".docx", ".docm"):
             raise ValueError("edit_word only works for .docx files.")
         data, meta = self._get(path)
-        new, changes = office.word_edit(data, edits, mode, self.author)
+        self._check_version(version, meta)
+        info: Dict[str, Any] = {}
+        new, changes = office.word_edit(data, edits, mode, self.author, info)
         res = self._save(path, new, meta, changes)
+        res.update(info)
         res["mode"] = mode
         return res
 
@@ -747,7 +810,7 @@ class Tools:
             raise ValueError("%s is a folder. Only single files can be deleted here; the user deletes folders in "
                              "OneDrive." % p)
         name = meta.get("name") or p.rsplit("/", 1)[-1]
-        if (confirm_name or "").strip() != name:
+        if show_name((confirm_name or "").strip()) != show_name(name):
             raise ValueError("Not deleted: confirm_name must be the file's exact name, %r. Ask the user first." % name)
         self.g.delete(meta)
         with self.cache_lock:

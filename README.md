@@ -8,7 +8,10 @@ you walk. Built for law students and lawyers who live in Word and PDF.
   footnotes, comments), PowerPoint (with speaker notes), Excel, plain text.
 - **Search the text:** Ctrl+F in one document, or one search across all your documents ("where does
   Canaris write about teleological reduction?"), with page, paragraph or footnote and a snippet.
-- **Change Word documents:** directly or as **tracked changes**, and add **comments** under your name.
+- **Change Word documents:** directly or as **tracked changes**, with *italic* and **bold** in new text, and add
+  **comments** under your name.
+- **Footnotes:** change, insert, delete and move them by the number you see in Word. If numbers shift, you get a list
+  of typed references such as "(Anm. 34)" that may no longer fit.
   Footnotes, citations, fields and formatting you do not touch stay as they were.
 - **Mark up PDFs:** highlight a passage and attach a note, or put a note in the margin. Saved into the
   PDF, so every PDF viewer shows it.
@@ -36,7 +39,7 @@ connectors, and a Mac or Linux computer for the setup (about 30 minutes, once).
 | `search_text` | Search the text of all documents (or one folder): which files match, where, with snippets |
 | `read_file` | Read PDF, Word, PowerPoint, Excel, text (long files in parts) |
 | `pdf_page_images` | Show PDF pages as images (scans, handwriting, markings) |
-| `edit_word` | Replace text, insert or delete paragraphs; `mode`: `direct` or `tracked` |
+| `edit_word` | Replace text (also around a footnote mark), format it, insert or delete paragraphs; change, insert, delete and move footnotes; `mode`: `direct` or `tracked` |
 | `comment_word` | Add margin comments to words or paragraphs |
 | `annotate_pdf` | Highlight a quoted passage (with an optional note) or add a margin note on a PDF page |
 | `edit_powerpoint`, `edit_excel` | Replace slide text, set cell values |
@@ -148,7 +151,9 @@ onedrive.com). Sharing links keep working after the move.
 ## Limits
 
 - Word: text that crosses a footnote mark, field, link or someone else's tracked change cannot be replaced
-  in one piece (the tool says so). Footnote text itself is read, not edited. Old `.doc/.ppt/.xls` files:
+  in one piece (the tool says so). Moving a footnote works only as a direct change. A footnote that a Word
+  cross-reference points at can be moved but not deleted. Typed references ("Anm. 34") are reported, never changed.
+  If Word restarts the numbers per page or section, the connector counts through the whole document. Old `.doc/.ppt/.xls` files:
   save them as `.docx/.pptx/.xlsx` first.
 - Excel workbooks with charts, pictures, pivot tables or macros can be read but not edited (the editing
   library would drop those parts).
@@ -161,7 +166,10 @@ onedrive.com). Sharing links keep working after the move.
   in the background); later searches are quick. Scanned pages are read with OCR in the background, a few
   seconds per page, so a long scan becomes searchable over some minutes. Files over 60 MB are not read.
 - Matching ignores case, accents and line breaks, and joins words split by a hyphen at a line end.
-- No conflict merging: if a file changed since Claude read it, the save is refused and Claude reads it again.
+- No conflict merging: `read_file` returns a `version`, `edit_word` needs it back. If the file changed since Claude
+  read it, the save is refused and Claude reads it again.
+- OneDrive names can't contain `?`. The OneDrive app on a Mac stores such a name with `&#x3f;` instead; the connector
+  accepts and shows `?`.
 
 ## Maintenance
 

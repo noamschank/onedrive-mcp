@@ -40,11 +40,20 @@ class NotConnected(Exception):
     pass
 
 
+# OneDrive names can't contain "?". The OneDrive app on a Mac stores such a name like this and shows "?" there.
+QUESTION = "&#x3f;"
+
+
+def show_name(name: str) -> str:
+    return name.replace(QUESTION, "?")
+
+
 def clean_path(path: Optional[str]) -> str:
     """'Folder/Sub/file.docx' relative to the app folder; refuses anything that could climb out."""
     p = (path or "").replace("\\", "/").strip().strip("/")
     if p in ("", "."):
         return ""
+    p = p.replace("?", QUESTION)
     parts = p.split("/")
     for part in parts:
         if part in ("", ".", "..") or part.strip() != part or any(ch in part for ch in '"*:<>?|') \

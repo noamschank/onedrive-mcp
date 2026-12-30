@@ -307,7 +307,9 @@ def _word_paragraphs(doc: Any) -> List[Any]:
     return out
 
 
-def _para_text(p: Any) -> str:
+def _para_text(p: Any, labels: Optional[dict] = None) -> str:
+    """Text as read_file shows it. labels: (kind, w:id) -> visible footnote number, from wordedit.labels(doc)."""
+    labels = labels or {}
     parts = []
     for el in p.iter():
         tag = el.tag
@@ -317,10 +319,12 @@ def _para_text(p: Any) -> str:
             parts.append("\t")
         elif tag in (W + "br", W + "cr"):
             parts.append("\n")
+        elif tag == W + "noBreakHyphen":
+            parts.append("\u2011")
         elif tag == W + "footnoteReference":
-            parts.append("[^%s]" % el.get(W + "id"))
+            parts.append("[^%s]" % labels.get(("footnote", el.get(W + "id")), "*"))
         elif tag == W + "endnoteReference":
-            parts.append("[^e%s]" % el.get(W + "id"))
+            parts.append("[^%s]" % labels.get(("endnote", el.get(W + "id")), "e*"))
     return "".join(parts)
 
 
@@ -339,27 +343,35 @@ def _style_name(doc: Any, p: Any) -> str:
 
 
 def _footnotes(doc: Any) -> List[str]:
-    from lxml import etree
-    out = []
-    for rel in doc.part.rels.values():
-        if rel.reltype.endswith("/footnotes") and not rel.is_external:
-            root = etree.fromstring(rel.target_part.blob)
-            for fn in root.iter(W + "footnote"):
-                if fn.get(W + "type") in ("separator", "continuationSeparator", "continuationNotice"):
-                    continue
-                text = " ".join(_para_text(p).strip() for p in fn.iter(W + "p")).strip()
-                out.append("[^%s] %s" % (fn.get(W + "id"), text))
-    return out
+    """'[^n] text' for every footnote, n being the number the reader sees."""
+    import wordedit
+    return ["[^%d] %s%s" % (n, "(deletion tracked) " if gone else "", wordedit.note_text(note))
+            for n, note, gone in wordedit.notes_in_order(doc)]
 
 
-def word_read(data: bytes, start: int = 0) -> Dict[str, Any]:
+def _note_page(notes: List[str], first: int, budget: int) -> Dict[str, Any]:
+    shown, cut = _clip(notes[first - 1:], budget)
+    res: Dict[str, Any] = {"footnotes": "\n".join(shown)}
+    if cut:
+        res["more_footnotes"] = "Continue with footnotes_start=%d." % (first + len(shown))
+    return res
+
+
+def word_read(data: bytes, start: int = 0, footnotes_start: Optional[int] = None) -> Dict[str, Any]:
+    import wordedit
     doc = _open_docx(data)
     paras = _word_paragraphs(doc)
+    notes = _footnotes(doc)
+    if footnotes_start is not None:
+        if notes and not 1 <= footnotes_start <= len(notes):
+            raise EditError("footnotes_start must be between 1 and %d." % len(notes))
+        return {"paragraphs": len(paras), "footnotes_total": len(notes), **_note_page(notes, footnotes_start, MAX_TEXT)}
+    labels = wordedit.labels(doc)
     lines = []
     for i, p in enumerate(paras):
         if i < start:
             continue
-        text = _para_text(p)
+        text = _para_text(p, labels)
         if not text.strip():
             continue
         style = _style_name(doc, p)
@@ -373,14 +385,15 @@ def word_read(data: bytes, start: int = 0) -> Dict[str, Any]:
         lines.append("¶%d%s %s" % (i, " (%s)" % ", ".join(tags) if tags else "", text))
     shown, cut = _clip(lines)
     res: Dict[str, Any] = {"paragraphs": len(paras), "text": "\n".join(shown)}
+    if notes:
+        res["footnotes_total"] = len(notes)
+        if wordedit.numbering_note(doc):
+            res["numbering"] = wordedit.numbering_note(doc)
     if cut:
         last = int(shown[-1].split(" ", 1)[0][1:]) if shown else start
         res["more"] = "Continue with start=%d." % (last + 1)
-    else:
-        notes = _footnotes(doc)
-        if notes:
-            fn, fcut = _clip(notes, MAX_TEXT // 2)
-            res["footnotes"] = "\n".join(fn) + ("\n[more footnotes not shown]" if fcut else "")
+    elif notes:
+        res.update(_note_page(notes, 1, MAX_TEXT // 2))
     try:
         comments = [{"author": c.author, "text": c.text} for c in doc.comments]
         if comments:
@@ -427,17 +440,6 @@ def _wrap(run: Any, wrapper: Any) -> Any:
     return wrapper
 
 
-def _new_run(rpr_from: Optional[Any], text: str) -> Any:
-    r = _el("w:r")
-    if rpr_from is not None and rpr_from.find(W + "rPr") is not None:
-        r.append(deepcopy(rpr_from.find(W + "rPr")))
-    t = _el("w:t")
-    t.text = text
-    t.set(XML_SPACE, "preserve")
-    r.append(t)
-    return r
-
-
 def _mark_paragraph(p: Any, mark: Any) -> None:
     ppr = p.find(W + "pPr")
     if ppr is None:
@@ -456,13 +458,6 @@ def _mark_paragraph(p: Any, mark: Any) -> None:
     rpr.insert(0, mark)
 
 
-def _first_plain_run(p: Any) -> Optional[Any]:
-    for run, text in _segments(p, WT):
-        if text is not None:
-            return run
-    return None
-
-
 def _style_id(doc: Any, name: str) -> str:
     for s in doc.styles:
         if s.name.lower() == name.lower() or s.style_id.lower() == name.lower():
@@ -470,110 +465,10 @@ def _style_id(doc: Any, name: str) -> str:
     raise EditError("Unknown style %r. Use a style name that appears in word_read, e.g. 'Heading 1'." % name)
 
 
-def word_edit(data: bytes, edits: List[dict], mode: str, author: str) -> Tuple[bytes, List[str]]:
-    if mode not in ("direct", "tracked"):
-        raise EditError("mode must be 'direct' or 'tracked' (ask the user which one).")
-    if not edits:
-        raise EditError("No edits given.")
-    doc = _open_docx(data)
-    paras = _word_paragraphs(doc)
-    rev = _Rev(doc, author)
-    tracked = mode == "tracked"
-    done = []
-
-    def para(e: dict) -> Any:
-        i = e.get("paragraph")
-        if not isinstance(i, int) or not 0 <= i < len(paras):
-            raise EditError("Paragraph %r does not exist (0-%d)." % (i, len(paras) - 1))
-        return paras[i]
-
-    for n, e in enumerate(edits, 1):
-        op = e.get("op")
-        try:
-            p = para(e)
-            if op == "replace":
-                runs = _isolate(p, WT, e.get("find") or "")
-                new = e.get("replace", "")
-                if tracked:
-                    last = None
-                    for r in runs:
-                        _to_deleted(r)
-                        last = _wrap(r, rev.mark("w:del"))
-                    if new:
-                        ins = rev.mark("w:ins")
-                        ins.append(_new_run(runs[0], new))
-                        last.addnext(ins)
-                else:
-                    if new:
-                        _set_text(runs[0], WT, new)
-                        for r in runs[1:]:
-                            r.getparent().remove(r)
-                    else:
-                        for r in runs:
-                            r.getparent().remove(r)
-                done.append("¶%d: replaced %r with %r" % (e["paragraph"], e.get("find"), new))
-            elif op in ("insert_after", "insert_before"):
-                text = e.get("text") or ""
-                if not text:
-                    raise EditError("insert needs text")
-                newp = _el("w:p")
-                ppr = p.find(W + "pPr")
-                if ppr is not None:
-                    ppr = deepcopy(ppr)
-                    for bad in ppr.findall(W + "sectPr") + ppr.findall(W + "rPr") + ppr.findall(W + "pPrChange"):
-                        ppr.remove(bad)
-                    newp.append(ppr)
-                if e.get("style"):
-                    ppr = newp.find(W + "pPr")
-                    if ppr is None:
-                        ppr = _el("w:pPr")
-                        newp.insert(0, ppr)
-                    ps = ppr.find(W + "pStyle")
-                    if ps is None:
-                        ps = _el("w:pStyle")
-                        ppr.insert(0, ps)
-                    ps.set(W + "val", _style_id(doc, e["style"]))
-                    num = ppr.find(W + "numPr")
-                    if num is not None:
-                        ppr.remove(num)
-                run = _new_run(_first_plain_run(p), text)
-                if tracked:
-                    ins = rev.mark("w:ins")
-                    ins.append(run)
-                    newp.append(ins)
-                    _mark_paragraph(newp, rev.mark("w:ins"))
-                else:
-                    newp.append(run)
-                if op == "insert_after":
-                    p.addnext(newp)
-                else:
-                    p.addprevious(newp)
-                done.append("¶%d: inserted a paragraph %s" % (e["paragraph"], op.split("_")[1]))
-            elif op == "delete_paragraph":
-                ppr = p.find(W + "pPr")
-                if ppr is not None and ppr.find(W + "sectPr") is not None:
-                    raise EditError("This paragraph ends a section (page layout); delete it in Word instead.")
-                if tracked:
-                    for r in list(p.iter(W + "r")):
-                        anc = r.getparent()
-                        if anc.tag == W + "del":
-                            continue
-                        _to_deleted(r)
-                        _wrap(r, rev.mark("w:del"))
-                    _mark_paragraph(p, rev.mark("w:del"))
-                else:
-                    if p.find(".//" + W + "footnoteReference") is not None:
-                        raise EditError("This paragraph has footnotes; delete it with mode 'tracked' or in Word, "
-                                        "so the footnotes are not lost by accident.")
-                    if p.getparent().tag == W + "tc" and len(p.getparent().findall(W + "p")) == 1:
-                        raise EditError("This is the only paragraph of a table cell; replace its text instead.")
-                    p.getparent().remove(p)
-                done.append("¶%d: deleted the paragraph" % e["paragraph"])
-            else:
-                raise EditError("Unknown op %r (use replace, insert_after, insert_before, delete_paragraph)." % op)
-        except EditError as err:
-            raise EditError("Edit %d (%s): %s Nothing was saved." % (n, op, err))
-    return _save(doc), done
+def word_edit(data: bytes, edits: List[dict], mode: str, author: str, info: Optional[dict] = None) -> Tuple[bytes, List[str]]:
+    """All edit_word operations; see wordedit.py. `info` receives warnings for the user."""
+    import wordedit
+    return wordedit.edit(data, edits, mode, author, info)
 
 
 def word_comment(data: bytes, comments: List[dict], author: str, initials: str) -> Tuple[bytes, List[str]]:
