@@ -1,6 +1,7 @@
-"""Check upload_file against the real server. Run by the owner on a Mac with the OneDrive app:
+"""Check upload_file and create_upload_link against the real server. Run by the owner on a Mac with the OneDrive app:
 
     uv run --python 3.13 --with-requirements requirements.txt python tests/live_check.py
+    (add --link to check only create_upload_link, with one PDF sent by curl)
 
 It signs in like Claude does (passphrase from the Mac's Keychain, or typed), uploads test files into
 _Connector-Test, waits until OneDrive has synced them to this Mac, and compares the SHA-256 hashes there.
@@ -20,6 +21,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -202,6 +204,63 @@ def run(base: str, local_root: str, phrase: str, cache: str) -> bool:
     return ok
 
 
+def run_link(base: str, local_root: str, phrase: str, cache: str, sync_seconds: int = 60) -> bool:
+    """One PDF through a one-time link, sent with curl."""
+    token, cid = sign_in(base, phrase, cache)
+    results = []
+
+    def check(label, good, detail=""):
+        results.append(bool(good))
+        print("%s  %s%s" % ("OK    " if good else "FAILED", label, "  (%s)" % detail if detail else ""), flush=True)
+
+    def curl(url, file):
+        r = subprocess.run(["curl", "-sS", "-m", "60", "-T", file, url], capture_output=True, text=True)
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            return {"error": (r.stderr or r.stdout)[:200].replace(url, "(link)")}
+
+    try:
+        data = make_pdf("Test PDF for create_upload_link", 1024 * 1024)
+        digest = hashlib.sha256(data).hexdigest()
+        name = time.strftime("%Y%m%d-%H%M%S") + " Link Prüfung.pdf"
+        st, _, b = http("POST", base + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "create_upload_link", "arguments": {"path": FOLDER + "/" + name, "size_bytes": len(data),
+                                                        "sha256": digest}}}, token)
+        res = json.loads(json.loads(b)["result"]["content"][0]["text"]) if st == 200 else {"error": "HTTP %d" % st}
+        url = res.get("upload_url", "")
+        check("link created", url.startswith(base + "/upload/"), res.get("error", ""))
+        if url:
+            with tempfile.TemporaryDirectory() as d:
+                file = os.path.join(d, "test.pdf")
+                with open(file, "wb") as f:
+                    f.write(data)
+                res = curl(url, file)
+                good = res.get("saved") == FOLDER + "/" + name and res.get("sha256") == digest \
+                    and res.get("size_bytes") == len(data) and "warning" not in res
+                check("PDF sent with curl and saved", good, res.get("error") or res.get("warning") or "%d bytes" % len(data))
+                res = curl(url, file)
+                check("the same link does not work twice", "already used" in res.get("error", ""), res.get("error", ""))
+            print("Waiting for OneDrive to sync the file to this Mac (up to %d seconds) ..." % sync_seconds, flush=True)
+            deadline, got = time.time() + sync_seconds, ""
+            while good:
+                path = find_local(os.path.join(local_root, FOLDER), name)
+                try:
+                    with open(path or "", "rb") as f:
+                        got = hashlib.sha256(f.read()).hexdigest()
+                except OSError:
+                    got = ""
+                if got == digest or time.time() > deadline:
+                    break
+                time.sleep(1)
+            check("same file in OneDrive", got == digest, "SHA-256 " + got[:12] + "..." if got else "not synced in time")
+    finally:
+        http("POST", base + "/revoke", {"token": token, "client_id": cid}, form=True)
+    print("\n%s" % ("All checks passed. You can delete the folder %s in OneDrive." % FOLDER if all(results)
+                    else "Some checks FAILED; copy this output for Claude."))
+    return all(results)
+
+
 def main() -> None:
     with open(os.path.join(HERE, "..", "fly.toml"), encoding="utf-8") as f:
         cfg = f.read()
@@ -213,7 +272,8 @@ def main() -> None:
     if not os.path.isdir(root):
         sys.exit("The synced OneDrive folder was not found: %s" % root)
     cache = os.path.join(HERE, "..", "data", "live_check_client")
-    sys.exit(0 if run("https://" + setting("PUBLIC_HOST"), root, passphrase(), cache) else 1)
+    check = run_link if "--link" in sys.argv[1:] else run
+    sys.exit(0 if check("https://" + setting("PUBLIC_HOST"), root, passphrase(), cache) else 1)
 
 
 if __name__ == "__main__":

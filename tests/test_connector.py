@@ -802,10 +802,12 @@ def test_live_check_script(live, tmp_path, monkeypatch, capsys):
     fake.upload = synced
     args = (base, str(tmp_path / "sync"), "correct-horse-battery-staple", str(tmp_path / "data" / "client"))
     assert live_check.run(*args), capsys.readouterr().out
+    assert live_check.run_link(*args, sync_seconds=5), capsys.readouterr().out
     monkeypatch.setattr(live_check, "SYNC_SECONDS", 0)
     fake.upload = real  # nothing arrives on the Mac: the check must fail
     monkeypatch.setattr(live_check.time, "strftime", lambda *a: "second-run")
     assert not live_check.run(*args)
+    assert not live_check.run_link(*args, sync_seconds=0)
 
 
 # --------------------------------------------------------------------------- create_upload_link
