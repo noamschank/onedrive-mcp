@@ -23,7 +23,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 VERSION = "1.0.0"
 SCOPE = "onedrive"
@@ -90,7 +90,8 @@ class ConnectorServer:
                  call: Callable[[str, dict], Any], state_path: str, port: int, passphrase: str,
                  bind: str = "0.0.0.0", allowed_hosts: tuple = (), log: Callable[[str], None] = print,
                  extra_routes: Optional[dict] = None, login_hint: str = "",
-                 receive: Optional[Callable[[str, Optional[int], Callable[[int], bytes]], tuple]] = None):
+                 receive: Optional[Callable[[str, Optional[int], Callable[[int], bytes]], tuple]] = None,
+                 give: Optional[Callable[[str], tuple]] = None):
         if len(passphrase) < 16:
             raise ValueError("CONNECTOR_PASSPHRASE must be at least 16 characters")
         self.name = name
@@ -102,6 +103,7 @@ class ConnectorServer:
         self.allowed_hosts = tuple(h.lower() for h in allowed_hosts)
         self.extra_routes = extra_routes or {}
         self.login_hint = login_hint
+        self.give = give        # GET /download/<one-time token>: token -> (status, reply or bytes, file name)
         self.receive = receive  # PUT /upload/<one-time token>: (token, length, read) -> (status, reply)
         self.state = State(state_path)
         self.state.set_passphrase(passphrase)
@@ -174,7 +176,7 @@ class _Handler(BaseHTTPRequestHandler):
         msg = fmt % args
         if "/mcp" in msg or "/health" in msg:  # tool calls are logged separately, with more detail
             return
-        msg = re.sub(r"/upload/[^\s\"']+", "/upload/(hidden)", msg)  # the token is the whole secret of a link
+        msg = re.sub(r"/(upload|download)/[^\s\"']+", r"/\1/(hidden)", msg)  # the token is the whole secret of a link
         self.connector.log("http %s" % msg.split("?")[0])
 
     # ---- plumbing
@@ -330,6 +332,10 @@ class _Handler(BaseHTTPRequestHandler):
                 handler = lambda: extra(self)  # noqa: E731
             if handler:
                 return handler()
+            if method == "GET" and self.connector.give and path.startswith("/download/"):
+                status, reply, name = self.connector.give(path[len("/download/"):])
+                return self.send(status, reply, "application/octet-stream" if name else "application/json", {
+                    "Content-Disposition": "attachment; filename*=UTF-8''" + quote(name, safe="")} if name else None)
             if path == "/mcp":
                 return self.send(405, {"error": "method not allowed"}, headers={"Allow": "POST"})
             self.send(404, {"error": "not found"})

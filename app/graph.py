@@ -217,6 +217,39 @@ class Graph:
         with urllib.request.urlopen(urllib.request.Request(url), timeout=120) as r:
             return r.read(MAX_DOWNLOAD + 1), meta
 
+    def _fetch(self, url: str) -> bytes:
+        """GET an address that may redirect to a pre-authenticated one; that one never gets our token."""
+        class Stay(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a: Any, **k: Any) -> None:
+                return None
+        req = urllib.request.Request(GRAPH + url, headers={"Authorization": "Bearer " + self._access()})
+        try:
+            with urllib.request.build_opener(Stay).open(req, timeout=60) as r:
+                return r.read(MAX_DOWNLOAD + 1)
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and (e.headers.get("Location") or "").startswith("https://"):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(e.headers["Location"]), timeout=120) as r:
+                        return r.read(MAX_DOWNLOAD + 1)
+                except urllib.error.HTTPError as e2:
+                    raise GraphError(e2.code, "download_failed", "The file could not be fetched.")
+            try:
+                err = json.load(e).get("error", {})
+            except Exception:
+                err = {}
+            raise GraphError(e.code, err.get("code", "error"), err.get("message", str(e))[:300])
+
+    def pdf(self, meta: dict) -> bytes:
+        """The Office file as PDF, converted by Microsoft."""
+        return self._fetch(self._items_url(meta["id"]) + "/content?format=pdf")
+
+    def versions(self, meta: dict) -> List[dict]:
+        """Newest first; the first one is the current content."""
+        return self.request("GET", self._items_url(meta["id"]) + "/versions").get("value", [])
+
+    def version_content(self, meta: dict, version_id: str) -> bytes:
+        return self._fetch(self._items_url(meta["id"]) + "/versions/" + quote(version_id, safe="") + "/content")
+
     def upload(self, path: str, data: bytes, *, if_match: Optional[str] = None, new: bool = False) -> dict:
         """Replace a file (if_match = its eTag when read, so a change made meanwhile is not overwritten)
         or create one (new=True: fails if the name is taken)."""

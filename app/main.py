@@ -114,7 +114,7 @@ def main() -> None:
         name=NAME, instructions=instructions(os.environ.get("APP_FOLDER") or "Apps/<app name>"), tools=TOOLS, call=tools.call,
         state_path=os.path.join(data_dir, "state.json"), port=port, passphrase=passphrase,
         allowed_hosts=(host,), log=log, extra_routes=make_ms_routes(graph, audit, host),
-        receive=tools.receive_upload,
+        receive=tools.receive_upload, give=tools.give_download,
         login_hint="Claude wants to use your OneDrive app folder. Enter the connector passphrase.")
     connector.start()
     log("listening on :%d for %s (Microsoft %s)" % (port, host, "connected" if graph.connected() else

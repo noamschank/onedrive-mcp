@@ -37,17 +37,22 @@ connectors, and a Mac or Linux computer for the setup (about 30 minutes, once).
 | `list_folder`, `search_files` | Browse and find files by name |
 | `find_in_file` | Ctrl+F in one document: every match with page (PDF, plus the printed page if the PDF has page labels), ¶ or footnote (Word), slide or row |
 | `search_text` | Search the text of all documents (or one folder): which files match, where, with snippets |
-| `read_file` | Read PDF, Word (with footnotes, tracked changes and comments), PowerPoint, Excel, text (long files in parts) |
-| `pdf_page_images` | Show PDF pages as images (scans, handwriting, markings) |
+| `read_file` | Read PDF, Word (with footnotes, tracked changes and comments, on request with formatting), PowerPoint, Excel, text (long files in parts) |
+| `pdf_page_images` | Show pages of a PDF or Word file as images (scans, handwriting, layout) |
+| `check_references` | Does "Meier (Anm. 12)" or "a. a. O." point to a footnote that cites Meier in full? |
+| `compare_word` | What differs between two Word files, or a file and an earlier version of it: text, footnotes, formatting |
+| `list_versions`, `restore_version` | Earlier versions kept by OneDrive; bring one back (the present one stays in the history) |
 | `review_changes` | Accept or reject tracked changes, single ones or all (also by author), footnotes included |
 | `replace_in_word` | Find and replace in the whole document with footnotes; always shows a preview of all hits first |
-| `edit_word` | Replace text (also around a footnote mark), format it, insert or delete paragraphs; change, insert, delete and move footnotes; `mode`: `direct` or `tracked` |
+| `edit_word` | Replace text (also around a footnote mark), format it; insert, delete, move, split, join and format paragraphs; change, insert, delete and move footnotes; `mode`: `direct` or `tracked` |
 | `comment_word` | Add comments to words, paragraphs or footnotes (placed at the mark, because Word shows none inside footnotes); answer, resolve, reopen, delete |
 | `annotate_pdf` | Highlight a quoted passage (with an optional note) or add a margin note on a PDF page |
 | `edit_powerpoint`, `edit_excel` | Replace slide text, set cell values |
-| `create_upload_link` | Save any finished file (PDF, image, Word, ...) unchanged, up to 10 MB: a one-time link to which Claude sends the file from its code workspace; never overwrites |
-| `upload_file` | The same without a code workspace, for small files: base64, in parts if needed; never overwrites; returns size and SHA-256 |
+| `create_upload_link` | Save any finished file (PDF, image, Word, ...) unchanged, up to 10 MB: a one-time link to which Claude sends the file from its code workspace; overwrites an existing file only if asked to and if it has not changed since |
+| `upload_file` | The same without a code workspace, for small files: base64, in parts if needed; same rule for overwriting; returns size and SHA-256 |
 | `create_file`, `create_folder` | New .docx, .xlsx, .md, .txt, .csv; never overwrites |
+| `create_download_link` | A private link to download one file: works once, for 10 minutes; no OneDrive sharing |
+| `copy_file`, `word_to_pdf` | Copy a file; save a Word file as PDF (converted by Microsoft); never overwrites |
 | `move_file` | Rename or move a file or folder inside the app folder; never overwrites, keeps the file type |
 | `delete_file` | Delete one file (never a folder); needs the file's exact name as confirmation; recycle bin keeps it 30 days |
 | `activity_log` | Which files were read or changed, and when |

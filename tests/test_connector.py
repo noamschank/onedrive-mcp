@@ -228,6 +228,7 @@ class FakeGraph:
         self.folders = {"", "Dummy"}
         self.etag = {k: "e1" for k in self.files}
         self.external_change = False
+        self.old = {}
 
     def connected(self):
         return True
@@ -265,9 +266,26 @@ class FakeGraph:
             raise GraphError(409, "nameAlreadyExists", "exists")
         if if_match and self.etag.get(p) != if_match:
             raise GraphError(412, "preconditionFailed", "changed")
+        if p in self.files:
+            self.old.setdefault(p, []).append(self.files[p])
         self.files[p] = data
         self.etag[p] = "e%d" % (int(self.etag.get(p, "e0")[1:]) + 1)
         return self._meta(p)
+
+    def pdf(self, meta):
+        import pymupdf
+        d = pymupdf.open()
+        d.new_page().insert_text((72, 72), "PDF of " + meta["name"])
+        return d.tobytes()
+
+    def versions(self, meta):
+        old = self.old.get(meta["id"], [])
+        return [{"id": "%d.0" % (len(old) + 1), "size": meta["size"]}] + [
+            {"id": "%d.0" % (i + 1), "size": len(old[i]), "lastModifiedDateTime": "2026-12-01T10:00:00Z",
+             "lastModifiedBy": {"user": {"displayName": "Anna"}}} for i in reversed(range(len(old)))]
+
+    def version_content(self, meta, version_id):
+        return self.old[meta["id"]][int(version_id.split(".")[0]) - 1]
 
     def create_folder(self, path):
         self.folders.add(clean_path(path))
@@ -302,7 +320,7 @@ def live(tmp_path):
     fake = FakeGraph()
     audit = tools_mod.AuditLog(str(tmp_path / "audit.log"), lambda m: None)
     t = tools_mod.Tools(fake, audit, "Anna Muster", "AM", links_dir=str(tmp_path / "links"))
-    c = server.ConnectorServer(receive=lambda *a: t.receive_upload(*a), name="OneDrive", instructions=tools_mod.instructions("Apps/Test"), tools=tools_mod.TOOLS,
+    c = server.ConnectorServer(receive=lambda *a: t.receive_upload(*a), give=lambda *a: t.give_download(*a), name="OneDrive", instructions=tools_mod.instructions("Apps/Test"), tools=tools_mod.TOOLS,
                                call=t.call, state_path=str(tmp_path / "state.json"), port=0, bind="127.0.0.1",
                                passphrase="correct-horse-battery-staple", log=lambda m: None)
     c.start()
@@ -321,7 +339,7 @@ def http(method, url, data=None, headers=None, form=False):
     body = None
     h = dict(headers or {})
     if data is not None:
-        body = urlencode(data).encode() if form else json.dumps(data).encode()
+        body = data if isinstance(data, bytes) else urlencode(data).encode() if form else json.dumps(data).encode()
         h["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
     req = urllib.request.Request(url, data=body, method=method, headers=h)
     opener = urllib.request.build_opener(NoRedirect)

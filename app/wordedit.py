@@ -1127,6 +1127,7 @@ def _stale_references(ctx: Ctx, before: Dict[str, int], after: Optional[Dict[str
 # =========================================================================== the edit_word operations
 
 OPS = ("replace", "format", "insert_after", "insert_before", "delete_paragraph",
+       "format_paragraph", "move_paragraph", "split_paragraph", "merge_paragraphs",
        "footnote_replace", "footnote_insert", "footnote_delete", "footnote_move")
 
 
@@ -1216,6 +1217,7 @@ def edit(data: bytes, edits: List[dict], mode: str, author: str, info: Optional[
         raise EditError("mode must be 'direct' or 'tracked' (ask the user which one).")
     if not edits:
         raise EditError("No edits given.")
+    import wordstruct
     doc = office._open_docx(data)
     ctx = Ctx(doc, mode, author)
     before = _accepted(ctx.refs)
@@ -1245,6 +1247,22 @@ def edit(data: bytes, edits: List[dict], mode: str, author: str, info: Optional[
             elif op == "delete_paragraph":
                 _delete_paragraph(ctx, _para(ctx, e))
                 done.append("¶%d: deleted the paragraph" % e["paragraph"])
+            elif op == "format_paragraph":
+                wordstruct.format_paragraph(ctx, _para(ctx, e), e.get("style"), e.get("layout"))
+                done.append("¶%d: paragraph format %s" % (e["paragraph"], ", ".join(
+                    "%s=%s" % kv for kv in [*([("style", e["style"])] if e.get("style") else []), *(e.get("layout") or {}).items()])))
+            elif op == "move_paragraph":
+                last = _para(ctx, {"paragraph": e["through"]}) if e.get("through") is not None else _para(ctx, e)
+                k = wordstruct.move_paragraphs(ctx, _para(ctx, e), last, _para(ctx, {"paragraph": e.get("to")}),
+                                               e.get("side") == "before")
+                done.append("¶%d%s: moved %s ¶%d" % (e["paragraph"], " and %d more" % (k - 1) if k > 1 else "",
+                                                     "before" if e.get("side") == "before" else "behind", e["to"]))
+            elif op == "split_paragraph":
+                wordstruct.split_paragraph(ctx, _para(ctx, e), e.get("after") or "")
+                done.append("¶%d: split after %r" % (e["paragraph"], e["after"]))
+            elif op == "merge_paragraphs":
+                wordstruct.merge_next(ctx, _para(ctx, e))
+                done.append("¶%d: joined with the next paragraph" % e["paragraph"])
             elif op == "footnote_replace":
                 k, _, note = _note(ctx, e)
                 if e.get("find"):

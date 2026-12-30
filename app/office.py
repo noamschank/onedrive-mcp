@@ -378,14 +378,23 @@ def _review_page(ctx: Any, first: int, budget: int) -> Dict[str, Any]:
 
 
 def word_read(data: bytes, start: int = 0, footnotes_start: Optional[int] = None,
-              review_start: Optional[int] = None) -> Dict[str, Any]:
+              review_start: Optional[int] = None, formatting: bool = False) -> Dict[str, Any]:
     import wordedit
+    import wordstruct
     doc = _open_docx(data)
     paras = _word_paragraphs(doc)
     if review_start is not None:
         res = _review_page(wordedit.Ctx(doc, "direct", ""), review_start, MAX_TEXT)
         return {"paragraphs": len(paras), **(res or {"note": "No tracked changes and no comments."})}
     notes = _footnotes(doc)
+    ctx = wordedit.Ctx(doc, "direct", "") if formatting else None
+    if ctx is not None:
+        notes = []
+        for n, note, gone in wordedit.notes_in_order(doc):
+            shown = [wordstruct.marked(ctx, p) for p in note.iter(W + "p")]
+            extra = [x for _, o in shown for x in wordstruct.describe(o)]
+            notes.append("[^%d] %s%s%s" % (n, "(deletion tracked) " if gone else "", "\n".join(t for t, _ in shown).strip(),
+                                           " {%s}" % "; ".join(extra) if extra else ""))
     if footnotes_start is not None:
         if notes and not 1 <= footnotes_start <= len(notes):
             raise EditError("footnotes_start must be between 1 and %d." % len(notes))
@@ -406,6 +415,9 @@ def word_read(data: bytes, start: int = 0, footnotes_start: Optional[int] = None
             tags.append("table")
         if p.find(".//" + W + "ins") is not None or p.find(".//" + W + "del") is not None:
             tags.append("has tracked changes")
+        if ctx is not None:
+            text, other = wordstruct.marked(ctx, p)
+            tags += wordstruct.layout_of(p) + wordstruct.describe(other)
         lines.append("¶%d%s %s" % (i, " (%s)" % ", ".join(tags) if tags else "", text))
     shown, cut = _clip(lines)
     res: Dict[str, Any] = {"paragraphs": len(paras), "text": "\n".join(shown)}

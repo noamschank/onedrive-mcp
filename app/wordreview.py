@@ -22,6 +22,8 @@ W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
 W15 = "{http://schemas.microsoft.com/office/word/2012/wordml}"
 REL_EXT = "http://schemas.microsoft.com/office/2011/relationships/commentsExtended"
 CT_EXT = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"
+BETWEEN = tuple(W + t for t in ("bookmarkStart", "bookmarkEnd", "proofErr", "moveFromRangeStart", "moveFromRangeEnd",
+                                "moveToRangeStart", "moveToRangeEnd", "commentRangeStart", "commentRangeEnd"))
 FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 RUN_CHANGES = tuple(W + t for t in ("ins", "del", "moveFrom", "moveTo"))
 COMES, GOES = (W + "ins", W + "moveTo"), (W + "del", W + "moveFrom")
@@ -205,8 +207,10 @@ def changes(ctx: Ctx) -> List[Change]:
         for el in (ppr.find(W + "rPr") if ppr.find(W + "rPr") is not None else []):
             if el.tag not in RUN_CHANGES:
                 continue
-            if el in names and names[el] in moves:
-                moves[names[el]].els.append(el)
+            move = next((names[x] for x in [el, *p.iter(el.tag)] if names.get(x) in moves), None) \
+                if el.tag in (W + "moveFrom", W + "moveTo") else None
+            if move is not None:
+                moves[move].els.append(el)
                 continue
             kind = "insert" if el.tag in COMES else "delete"
             content = [k for k in p if k.tag not in wordedit.IGNORED]
@@ -272,7 +276,7 @@ def _join_next(p: Any) -> None:
     if ppr is not None and ppr.find(W + "sectPr") is not None:
         return
     nxt = p.getnext()
-    while nxt is not None and nxt.tag in (W + "bookmarkStart", W + "bookmarkEnd", W + "proofErr"):
+    while nxt is not None and nxt.tag in BETWEEN:
         nxt = nxt.getnext()
     if nxt is None or nxt.tag != W + "p":
         alone = p.getparent().tag == W + "tc" and len(p.getparent().findall(W + "p")) == 1
