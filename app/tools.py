@@ -719,7 +719,7 @@ class Tools:
         self._word(path, *([old_path] if old_path else []))
         data, meta = self._get(path)
         old = self._get(old_path)[0] if old_path else self._old_version(meta, version_id or "")
-        return {"new": clean_path(path), "old": clean_path(old_path) if old_path else "version %s" % version_id,
+        return {"new": show_name(clean_path(path)), "old": show_name(clean_path(old_path)) if old_path else "version %s" % version_id,
                 **wordstruct.compare(old, data, start or 1)}
 
     def t_list_versions(self, path: str) -> dict:
@@ -834,7 +834,7 @@ class Tools:
         self._must_be_new(dst)
         data, _ = self._get(src)
         self.g.upload(dst, data, new=True)
-        return {"copied": src, "to": dst, "changes": ["copied to %s" % dst]}
+        return {"copied": show_name(src), "to": dst, "changes": ["copied to %s" % show_name(dst)]}
 
     def t_word_to_pdf(self, path: str, pdf_path: Optional[str] = None) -> dict:
         dst = clean_path(pdf_path or os.path.splitext(path)[0] + ".pdf")
@@ -843,7 +843,7 @@ class Tools:
         self._must_be_new(dst)
         data, _ = self._as_pdf(path)
         self.g.upload(dst, data, new=True)
-        return {"created": dst, "size_kb": round(len(data) / 1024), "changes": ["created %s" % dst]}
+        return {"created": show_name(dst), "size_kb": round(len(data) / 1024), "changes": ["created %s" % show_name(dst)]}
 
     def t_create_download_link(self, path: str) -> dict:
         p = clean_path(path)

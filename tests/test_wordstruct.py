@@ -199,6 +199,11 @@ def test_tools(live):  # noqa: F811
     assert fake.files["Dummy/Kopie.docx"] == first
     assert ok("compare_word", path=p, old_path="Dummy/Kopie.docx")["differences"] == 0
     no("copy_file", path=p, new_path="Dummy/Kopie.docx"), no("copy_file", path=p, new_path="Dummy/Kopie.pdf")
+    # names with "?" look like on the user's computer
+    ok("copy_file", path=p, new_path="Dummy/Was?.docx")
+    shown = [ok("copy_file", path="Dummy/Was?.docx", new_path="Dummy/Wer?.docx"), ok("word_to_pdf", path="Dummy/Wer?.docx"),
+             ok("compare_word", path="Dummy/Was?.docx", old_path="Dummy/Wer?.docx")]
+    assert "Was?" in str(shown) and "&#" not in str(shown)
     # PDF
     assert ok("word_to_pdf", path=p)["created"] == "Dummy/R.pdf" and fake.files["Dummy/R.pdf"].startswith(b"%PDF")
     no("word_to_pdf", path=p), no("word_to_pdf", path="Dummy/Notizen.md")
