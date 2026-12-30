@@ -15,7 +15,9 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
+import socket
 import threading
 import time
 import uuid
@@ -87,7 +89,8 @@ class ConnectorServer:
     def __init__(self, *, name: str, instructions: str, tools: List[dict],
                  call: Callable[[str, dict], Any], state_path: str, port: int, passphrase: str,
                  bind: str = "0.0.0.0", allowed_hosts: tuple = (), log: Callable[[str], None] = print,
-                 extra_routes: Optional[dict] = None, login_hint: str = ""):
+                 extra_routes: Optional[dict] = None, login_hint: str = "",
+                 receive: Optional[Callable[[str, Optional[int], Callable[[int], bytes]], tuple]] = None):
         if len(passphrase) < 16:
             raise ValueError("CONNECTOR_PASSPHRASE must be at least 16 characters")
         self.name = name
@@ -99,6 +102,7 @@ class ConnectorServer:
         self.allowed_hosts = tuple(h.lower() for h in allowed_hosts)
         self.extra_routes = extra_routes or {}
         self.login_hint = login_hint
+        self.receive = receive  # PUT /upload/<one-time token>: (token, length, read) -> (status, reply)
         self.state = State(state_path)
         self.state.set_passphrase(passphrase)
         self.port = port
@@ -170,6 +174,7 @@ class _Handler(BaseHTTPRequestHandler):
         msg = fmt % args
         if "/mcp" in msg or "/health" in msg:  # tool calls are logged separately, with more detail
             return
+        msg = re.sub(r"/upload/[^\s\"']+", "/upload/(hidden)", msg)  # the token is the whole secret of a link
         self.connector.log("http %s" % msg.split("?")[0])
 
     # ---- plumbing
@@ -249,6 +254,47 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")
+
+    def do_PUT(self) -> None:
+        """Only for one-time upload links. The link is checked before any of the file is accepted."""
+        self.close_connection = True
+        path = urlparse(self.path).path
+        status, reply = 404, {"error": "not found"}
+        self.unread = True
+        try:
+            if not self.host_allowed():
+                status, reply = 421, {"error": "misdirected_request"}
+            elif self.connector.receive and path.startswith("/upload/"):
+                self.connection.settimeout(60)
+                n = self.headers.get("Content-Length") or ""
+                status, reply = self.connector.receive(path[len("/upload/"):], int(n) if n.isdecimal() else None,
+                                                       self._read_upload)
+        except OSError as e:
+            self.connector.log("upload interrupted: %s" % e.__class__.__name__)
+            return
+        except Exception as e:  # never leak a traceback to the network
+            self.connector.log("error: %r" % (e,))
+            status, reply = 500, {"error": "server_error"}
+        self.send(status, reply, headers={"Connection": "close"})
+        if self.unread:
+            self._linger()
+
+    def _read_upload(self, n: int) -> bytes:
+        self.unread = False
+        return self.rfile.read(n)
+
+    def _linger(self) -> None:
+        """Throw away what the client is still sending for a moment; closing at once would reset the
+        connection and hide the error message from it."""
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(1)
+            end = time.time() + 5
+            while time.time() < end and self.connection.recv(65536):
+                pass
+        except OSError:
+            pass
 
     def do_OPTIONS(self) -> None:
         try:

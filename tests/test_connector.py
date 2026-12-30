@@ -299,12 +299,13 @@ class FakeGraph:
 def live(tmp_path):
     fake = FakeGraph()
     audit = tools_mod.AuditLog(str(tmp_path / "audit.log"), lambda m: None)
-    t = tools_mod.Tools(fake, audit, "Anna Muster", "AM")
-    c = server.ConnectorServer(name="OneDrive", instructions=tools_mod.instructions("Apps/Test"), tools=tools_mod.TOOLS,
+    t = tools_mod.Tools(fake, audit, "Anna Muster", "AM", links_dir=str(tmp_path / "links"))
+    c = server.ConnectorServer(receive=lambda *a: t.receive_upload(*a), name="OneDrive", instructions=tools_mod.instructions("Apps/Test"), tools=tools_mod.TOOLS,
                                call=t.call, state_path=str(tmp_path / "state.json"), port=0, bind="127.0.0.1",
                                passphrase="correct-horse-battery-staple", log=lambda m: None)
     c.start()
     base = "http://127.0.0.1:%d" % c.httpd.server_address[1]
+    t.public_url = base
     yield base, c, fake, audit, tmp_path
     c.stop()
 
@@ -805,3 +806,150 @@ def test_live_check_script(live, tmp_path, monkeypatch, capsys):
     fake.upload = real  # nothing arrives on the Mac: the check must fail
     monkeypatch.setattr(live_check.time, "strftime", lambda *a: "second-run")
     assert not live_check.run(*args)
+
+
+# --------------------------------------------------------------------------- create_upload_link
+
+import subprocess  # noqa: E402
+
+import links  # noqa: E402
+
+
+def curl(url, file, *extra):
+    r = subprocess.run(["curl", "-sS", "-m", "20", "-w", "\\n%{http_code}", *extra, "-T", str(file), url],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    body, _, status = r.stdout.rpartition("\n")
+    return int(status), json.loads(body)
+
+
+def make_link(base, token, path, data, **over):
+    args = {"path": path, "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), **over}
+    return call(base, token, "create_upload_link", **args)
+
+
+@pytest.fixture()
+def pdf(tmp_path):
+    data = make_pdf(["Rechnung"]) + b"\n%" + os.urandom(1_500_000)  # over 1 MB: curl asks first (Expect: 100-continue)
+    f = tmp_path / "Rechnung März.pdf"
+    f.write_bytes(data)
+    return f, data
+
+
+def test_link_upload_with_curl(live, pdf):
+    base, c, fake, audit, tmp = live
+    logged = []
+    c.log = logged.append
+    token = connect(base)
+    f, data = pdf
+    res, raw = make_link(base, token, "Dummy/Rechnung März.pdf", data)
+    assert not raw["isError"] and res["upload_url"].startswith(base + "/upload/") and "saved" not in res
+    assert "Dummy/Rechnung März.pdf" not in fake.files
+    url = res["upload_url"]
+    secret = url.rsplit("/", 1)[1]
+    assert secret not in "".join(os.listdir(tmp / "links"))
+    assert http("GET", url)[0] == 404 and http("POST", url, {})[0] == 404  # upload only, and still usable
+    status, out = curl(url, f)
+    assert status == 201 and out == {"saved": "Dummy/Rechnung März.pdf", "size_bytes": len(data),
+                                     "sha256": hashlib.sha256(data).hexdigest()}
+    assert fake.files["Dummy/Rechnung März.pdf"] == data
+    status, out = curl(url, f)  # once only
+    assert status == 404 and "already used" in out["error"]
+    assert os.listdir(tmp / "links") == []
+    entries = audit.tail(5)
+    assert [e["tool"] for e in entries] == ["create_upload_link", "upload_link"] and all(e["ok"] for e in entries)
+    assert secret not in open(audit.path).read() and secret not in "".join(logged)
+    assert any("/upload/(hidden)" in m for m in logged)
+
+
+def test_link_refuses_other_files_and_is_used_up(live, pdf, tmp_path):
+    base, _, fake, audit, _ = live
+    token = connect(base)
+    f, data = pdf
+    other = tmp_path / "other.pdf"
+    for content, word in ((data[:-1] + b"X", "SHA-256"), (data + b"X", "size"), (data[:100], "size")):
+        if content == data:
+            content = data[:-1] + b"Y"
+        other.write_bytes(content)
+        url = make_link(base, token, "Dummy/a.pdf", data)[0]["upload_url"]
+        status, out = curl(url, other)
+        assert status == 400 and word in out["error"], out
+        assert curl(url, f)[0] == 404
+        assert audit.tail(1)[0]["ok"] is False
+    url = make_link(base, token, "Dummy/a.pdf", data)[0]["upload_url"]
+    assert curl(url, f, "-H", "Transfer-Encoding: chunked")[0] == 411
+    assert "Dummy/a.pdf" not in fake.files
+    assert curl(base + "/upload/" + "A" * 43, f)[0] == 404
+    assert curl(base + "/upload/../mcp", f, "--path-as-is")[0] == 404
+    assert curl(base + "/mcp", f)[0] == 404
+
+
+def test_link_arguments_are_checked_first(live):
+    base, _, _, _, tmp = live
+    token = connect(base)
+    for over, word in (({"path": "../a.pdf"}, "Invalid path"), ({"path": "Dummy/Test.docx"}, "already exists"),
+                       ({"path": ""}, "file name"), ({"size_bytes": 10 * 1024 * 1024 + 1}, "too large"),
+                       ({"size_bytes": 0}, "size_bytes"), ({"sha256": "abc"}, "sha256")):
+        res, raw = make_link(base, token, **{"path": "Dummy/a.pdf", "data": b"x", **over})
+        assert raw["isError"] and word in res["error"], res
+    assert not (tmp / "links").exists()
+    tool = next(t for t in rpc(base, token, "tools/list")["tools"] if t["name"] == "create_upload_link")
+    assert tool["annotations"]["readOnlyHint"] is False
+    assert "create_upload_link FIRST" in rpc(base, token, "initialize")["instructions"]
+
+
+def test_link_never_overwrites_and_expires(live, pdf, monkeypatch):
+    base, _, fake, _, _ = live
+    token = connect(base)
+    f, data = pdf
+    url = make_link(base, token, "Dummy/a.pdf", data)[0]["upload_url"]
+    fake.files["Dummy/a.pdf"], fake.etag["Dummy/a.pdf"] = b"someone else", "e1"
+    status, out = curl(url, f)
+    assert status == 409 and "already exists" in out["error"] and fake.files["Dummy/a.pdf"] == b"someone else"
+    url = make_link(base, token, "Dummy/b.pdf", data)[0]["upload_url"]
+    now = links.time.time()
+    monkeypatch.setattr(links.time, "time", lambda: now + 601)
+    status, out = curl(url, f)
+    assert status == 404 and "Dummy/b.pdf" not in fake.files
+
+
+def test_link_survives_restart_and_works_once_in_parallel(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    token = links.LinkStore(str(tmp_path / "l")).create("a.pdf", 1, "0" * 64)
+    store = links.LinkStore(str(tmp_path / "l"))
+    with ThreadPoolExecutor(8) as pool:
+        got = list(pool.map(lambda _: store.take(token), range(16)))
+    assert [g["path"] for g in got if g] == ["a.pdf"]
+
+
+def test_link_open_limit_and_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(links, "MAX_OPEN", 1)
+    store = links.LinkStore(str(tmp_path / "l"))
+    store.create("a", 1, "0" * 64)
+    with pytest.raises(ValueError, match="Too many"):
+        store.create("b", 1, "0" * 64)
+    f = tmp_path / "l" / os.listdir(tmp_path / "l")[0]
+    os.utime(f, (1, 1))
+    store.create("b", 1, "0" * 64)
+    assert len(os.listdir(tmp_path / "l")) == 1
+
+
+def test_link_onedrive_trouble_and_cut_off(tmp_path):
+    t, fake, _ = make_tools(tmp_path)
+
+    def link():
+        r = t.t_create_upload_link("a.pdf", 3, hashlib.sha256(b"abc").hexdigest())
+        return r["upload_url"].rsplit("/", 1)[1]
+    status, out = t.receive_upload(link(), 3, lambda n: b"ab")
+    assert status == 400 and "cut off" in out["error"]
+
+    def fail(e):
+        def upload(*a, **k):
+            raise e
+        return upload
+    fake.upload = fail(GraphError(503, "x", "busy"))
+    status, out = t.receive_upload(link(), 3, lambda n: b"abc")
+    assert status == 502 and "busy" in out["error"]
+    fake.upload = fail(urllib.error.URLError("reset"))
+    status, out = t.receive_upload(link(), 3, lambda n: b"abc")
+    assert status == 502 and "not certain" in out["error"]

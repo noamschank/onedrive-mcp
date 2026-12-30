@@ -40,7 +40,8 @@ connectors, and a Mac or Linux computer for the setup (about 30 minutes, once).
 | `comment_word` | Add margin comments to words or paragraphs |
 | `annotate_pdf` | Highlight a quoted passage (with an optional note) or add a margin note on a PDF page |
 | `edit_powerpoint`, `edit_excel` | Replace slide text, set cell values |
-| `upload_file` | Save any finished file (PDF, image, Word, ...) unchanged, up to 10 MB, in parts if needed; never overwrites; returns size and SHA-256 |
+| `create_upload_link` | Save any finished file (PDF, image, Word, ...) unchanged, up to 10 MB: a one-time link to which Claude sends the file from its code workspace; never overwrites |
+| `upload_file` | The same without a code workspace, for small files: base64, in parts if needed; never overwrites; returns size and SHA-256 |
 | `create_file`, `create_folder` | New .docx, .xlsx, .md, .txt, .csv; never overwrites |
 | `move_file` | Rename or move a file or folder inside the app folder; never overwrites, keeps the file type |
 | `delete_file` | Delete one file (never a folder); needs the file's exact name as confirmation; recycle bin keeps it 30 days |
@@ -114,6 +115,9 @@ Claude → **Settings → Connectors → Add custom connector**: name `OneDrive`
 `https://<your-app>.fly.dev/mcp` → **Add** → **Connect**, paste the passphrase → **Allow Claude access**.
 It then works on your phone too. Try: *"What's in my OneDrive folder?"*
 
+For saving PDFs and images, Claude's code workspace must be able to reach your server: in Claude's settings for
+code execution, allow network access and add `<your-app>.fly.dev` to the allowed domains.
+
 Then move the folders Claude should work with into `OneDrive/Apps/<app name>` (in Finder, Explorer or at
 onedrive.com). Sharing links keep working after the move.
 
@@ -129,6 +133,8 @@ onedrive.com). Sharing links keep working after the move.
   Microsoft refresh token is a file readable only by the connector (mode 0600) on the encrypted volume.
 - **Isolation:** its own Fly.io app (own VM, volume, secrets). The process runs as an unprivileged user
   with no capabilities and `no_new_privs`. Only HTTPS is reachable; there is no SSH server on the internet.
+- **Upload links:** a 256-bit random token (stored only as a SHA-256 hash, never logged), one attempt, 10 minutes,
+  one path, size and SHA-256. The address only takes a PUT; it can't read, list or overwrite anything.
 - **Activity log:** every read, change and creation is logged to `/data/audit.log` and the Fly.io logs,
   with file names and actions, never contents. Search queries are logged (like file-name searches).
 - **Search index:** to make full-text search fast, the text extracted from your documents is kept in

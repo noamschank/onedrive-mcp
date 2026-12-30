@@ -1,7 +1,7 @@
 """OneDrive connector for Claude: entry point.
 
 Environment (fly.toml [env] and Fly.io secrets):
-  DATA_DIR              persistent volume (state.json, ms_token.json, audit.log, uploads/), default ./data
+  DATA_DIR              persistent volume (state.json, ms_token.json, audit.log, uploads/, links/), default ./data
   PORT                  default 8080
   PUBLIC_HOST           e.g. onedrive-mcp-12345.fly.dev (requests for other hosts are refused)
   MS_CLIENT_ID          Azure app registration "Application (client) ID" (not secret)
@@ -108,11 +108,13 @@ def main() -> None:
     audit = AuditLog(os.path.join(data_dir, "audit.log"), log)
     tools = Tools(graph, audit, os.environ.get("COMMENT_AUTHOR") or "Claude",
                   os.environ.get("COMMENT_INITIALS") or "C", index_path=os.path.join(data_dir, "textindex.sqlite"),
-                  log=log, uploads_dir=os.path.join(data_dir, "uploads"))
+                  log=log, uploads_dir=os.path.join(data_dir, "uploads"),
+                  links_dir=os.path.join(data_dir, "links"), public_url="%s://%s" % (scheme, host))
     connector = server.ConnectorServer(
         name=NAME, instructions=instructions(os.environ.get("APP_FOLDER") or "Apps/<app name>"), tools=TOOLS, call=tools.call,
         state_path=os.path.join(data_dir, "state.json"), port=port, passphrase=passphrase,
         allowed_hosts=(host,), log=log, extra_routes=make_ms_routes(graph, audit, host),
+        receive=tools.receive_upload,
         login_hint="Claude wants to use your OneDrive app folder. Enter the connector passphrase.")
     connector.start()
     log("listening on :%d for %s (Microsoft %s)" % (port, host, "connected" if graph.connected() else
