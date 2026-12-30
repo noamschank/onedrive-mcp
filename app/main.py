@@ -1,7 +1,7 @@
 """OneDrive connector for Claude: entry point.
 
 Environment (fly.toml [env] and Fly.io secrets):
-  DATA_DIR              persistent volume (state.json, ms_token.json, audit.log), default ./data
+  DATA_DIR              persistent volume (state.json, ms_token.json, audit.log, uploads/), default ./data
   PORT                  default 8080
   PUBLIC_HOST           e.g. onedrive-mcp-12345.fly.dev (requests for other hosts are refused)
   MS_CLIENT_ID          Azure app registration "Application (client) ID" (not secret)
@@ -108,7 +108,7 @@ def main() -> None:
     audit = AuditLog(os.path.join(data_dir, "audit.log"), log)
     tools = Tools(graph, audit, os.environ.get("COMMENT_AUTHOR") or "Claude",
                   os.environ.get("COMMENT_INITIALS") or "C", index_path=os.path.join(data_dir, "textindex.sqlite"),
-                  log=log)
+                  log=log, uploads_dir=os.path.join(data_dir, "uploads"))
     connector = server.ConnectorServer(
         name=NAME, instructions=instructions(os.environ.get("APP_FOLDER") or "Apps/<app name>"), tools=TOOLS, call=tools.call,
         state_path=os.path.join(data_dir, "state.json"), port=port, passphrase=passphrase,

@@ -637,3 +637,171 @@ def test_move_and_delete(live):
     assert not raw["isError"] and "recycle bin" in res["note"] and "Archiv/Dummy/Test.docx" not in fake.files
     log = [(e["tool"], e["action"], e["ok"]) for e in audit.tail(50)]
     assert ("delete_file", "delete", True) in log and ("move_file", "move", True) in log
+
+
+# --------------------------------------------------------------------------- upload_file
+
+import tools as _t  # noqa: E402
+import uploads  # noqa: E402
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def split(data: bytes, size: int = 48 * 1024) -> list:
+    return [data[i:i + size] for i in range(0, len(data), size)]
+
+
+def make_tools(tmp_path, fake=None):
+    fake = fake or FakeGraph()
+    audit = _t.AuditLog(str(tmp_path / "audit.log"), lambda m: None)
+    return _t.Tools(fake, audit, "A", "A", uploads_dir=str(tmp_path / "uploads")), fake, audit
+
+
+def open_uploads(tmp_path) -> list:
+    d = tmp_path / "uploads"
+    return os.listdir(d) if d.exists() else []
+
+
+def test_upload_one_call(live):
+    base, _, fake, audit, _ = live
+    token = connect(base)
+    tool = next(t for t in rpc(base, token, "tools/list")["tools"] if t["name"] == "upload_file")
+    assert tool["annotations"]["readOnlyHint"] is False and "content" in tool["inputSchema"]["required"]
+    data = bytes(range(256)) * 10
+    res, raw = call(base, token, "upload_file", path="Dummy/Übung März 2.pdf", content=b64(data))
+    assert not raw["isError"]
+    assert res == {"saved": "Dummy/Übung März 2.pdf", "size_bytes": 2560, "sha256": hashlib.sha256(data).hexdigest()}
+    assert fake.files["Dummy/Übung März 2.pdf"] == data
+    last = audit.tail(1)[0]
+    assert last["tool"] == "upload_file" and last["action"] == "create" and res["sha256"] in last["detail"]
+    res, raw = call(base, token, "upload_file", path="Dummy/Test.docx", content=b64(data))
+    assert raw["isError"] and "already exists" in res["error"] and fake.files["Dummy/Test.docx"] != data
+    for bad in ("../x.pdf", "Dummy/../../x.pdf", ""):
+        assert call(base, token, "upload_file", path=bad, content=b64(data))[1]["isError"]
+
+
+def test_upload_parts_out_of_order_and_across_restart(tmp_path):
+    t, fake, audit = make_tools(tmp_path)
+    data = os.urandom(1024 * 1024 + 17)
+    parts = split(data)
+    n = len(parts)
+    first = t.call("upload_file", dict(path="a.pdf", content=b64(parts[0]), part=1, total_parts=n))
+    uid = first["upload_id"]
+    order = list(range(2, n + 1))
+    order[0], order[5] = order[5], order[0]
+    for i in order[:-1]:
+        res = t.call("upload_file", dict(path="a.pdf", content=b64(parts[i - 1]), part=i, total_parts=n, upload_id=uid))
+        assert "a.pdf" not in fake.files and "saved" not in res
+    assert audit.tail(50) == []  # parts change nothing in OneDrive
+    t, _, audit = make_tools(tmp_path, fake)  # the server slept and started again
+    res = t.call("upload_file", dict(path="a.pdf", content=b64(parts[-1]), part=n, total_parts=n, upload_id=uid))
+    assert res["size_bytes"] == len(data) and res["sha256"] == hashlib.sha256(data).hexdigest()
+    assert fake.files["a.pdf"] == data and open_uploads(tmp_path) == []
+    assert len(audit.tail(50)) == 1
+
+
+def test_upload_missing_part_then_finished(tmp_path):
+    t, fake, _ = make_tools(tmp_path)
+    uid = t.call("upload_file", dict(path="a.jpg", content=b64(b"one"), part=1, total_parts=3))["upload_id"]
+    res = t.call("upload_file", dict(path="a.jpg", content=b64(b"three"), part=3, total_parts=3, upload_id=uid))
+    assert "missing: 2" in res["error"] and "a.jpg" not in fake.files
+    res = t.call("upload_file", dict(path="a.jpg", content=b64(b"two"), part=2, total_parts=3, upload_id=uid))
+    assert fake.files["a.jpg"] == b"onetwothree" and res["saved"] == "a.jpg"
+
+
+@pytest.mark.parametrize("bad", ["", "abc", "ab$=", "data:application/pdf;base64,AAAA", "äöüß", "AA==AAAA"])
+def test_upload_refuses_bad_base64(tmp_path, bad):
+    t, fake, _ = make_tools(tmp_path)
+    assert "base64" in t.call("upload_file", dict(path="a.pdf", content=bad))["error"]
+    assert "a.pdf" not in fake.files
+
+
+def test_upload_size_limit(tmp_path, monkeypatch):
+    t, fake, _ = make_tools(tmp_path)
+    monkeypatch.setattr(uploads, "MAX_FILE", 100)
+    assert "too large" in t.call("upload_file", dict(path="a", content=b64(b"x" * 101)))["error"]
+    uid = t.call("upload_file", dict(path="a", content=b64(b"x" * 60), part=1, total_parts=2))["upload_id"]
+    res = t.call("upload_file", dict(path="a", content=b64(b"x" * 60), part=2, total_parts=2, upload_id=uid))
+    assert "too large" in res["error"] and "a" not in fake.files and open_uploads(tmp_path) == []
+    # sending the same part twice doesn't count twice
+    uid = t.call("upload_file", dict(path="a", content=b64(b"x" * 60), part=1, total_parts=2))["upload_id"]
+    t.call("upload_file", dict(path="a", content=b64(b"y" * 60), part=1, total_parts=2, upload_id=uid))
+    t.call("upload_file", dict(path="a", content=b64(b"z" * 40), part=2, total_parts=2, upload_id=uid))
+    assert fake.files["a"] == b"y" * 60 + b"z" * 40
+
+
+def test_upload_refuses_wrong_part_arguments(tmp_path):
+    t, _, _ = make_tools(tmp_path)
+    c = b64(b"x")
+    assert "both part and total_parts" in t.call("upload_file", dict(path="a", content=c, part=1))["error"]
+    assert "not possible" in t.call("upload_file", dict(path="a", content=c, part=3, total_parts=2))["error"]
+    assert "upload_id is missing" in t.call("upload_file", dict(path="a", content=c, part=2, total_parts=2))["error"]
+    for uid in ("../../etc", "0" * 24):
+        assert "Unknown upload_id" in t.call("upload_file", dict(path="a", content=c, part=2, total_parts=2,
+                                                                 upload_id=uid))["error"]
+    uid = t.call("upload_file", dict(path="a", content=c, part=1, total_parts=2))["upload_id"]
+    assert "belongs to" in t.call("upload_file", dict(path="b", content=c, part=2, total_parts=2, upload_id=uid))["error"]
+
+
+def test_upload_name_taken_meanwhile_and_retry(tmp_path):
+    t, fake, _ = make_tools(tmp_path)
+    args = dict(path="a", total_parts=2)
+    uid = t.call("upload_file", dict(args, content=b64(b"1"), part=1))["upload_id"]
+    real = fake.upload
+
+    def busy(*a, **k):
+        raise GraphError(503, "serviceNotAvailable", "busy")
+    fake.upload = busy
+    assert "busy" in t.call("upload_file", dict(args, content=b64(b"2"), part=2, upload_id=uid))["error"]
+    fake.upload = real
+    fake.files["a"], fake.etag["a"] = b"someone else", "e1"
+    assert "already exists" in t.call("upload_file", dict(args, content=b64(b"2"), part=2, upload_id=uid))["error"]
+    assert fake.files["a"] == b"someone else" and open_uploads(tmp_path) == []
+
+
+def test_upload_cleanup_and_open_limit(tmp_path, monkeypatch):
+    t, _, _ = make_tools(tmp_path)
+    monkeypatch.setattr(uploads, "MAX_OPEN", 1)
+    first = dict(path="a", content=b64(b"1"), part=1, total_parts=2)
+    uid = t.call("upload_file", first)["upload_id"]
+    assert "Too many" in t.call("upload_file", dict(first, path="b"))["error"]
+    old = 1_000_000_000
+    os.utime(tmp_path / "uploads" / uid, (old, old))
+    assert "upload_id" in t.call("upload_file", dict(first, path="b"))
+    assert uid not in open_uploads(tmp_path)
+
+
+def test_upload_parallel_parts_save_once(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    t, fake, _ = make_tools(tmp_path)
+    data = os.urandom(300_000)
+    parts = split(data, 10_000)
+    n = len(parts)
+    uid = t.call("upload_file", dict(path="a", content=b64(parts[0]), part=1, total_parts=n))["upload_id"]
+    with ThreadPoolExecutor(8) as pool:
+        res = list(pool.map(lambda i: t.call("upload_file", dict(path="a", content=b64(parts[i - 1]), part=i,
+                                                                 total_parts=n, upload_id=uid)), range(2, n + 1)))
+    assert sum("saved" in r for r in res) == 1 and fake.files["a"] == data
+
+
+def test_live_check_script(live, tmp_path, monkeypatch, capsys):
+    """The script for the real server, run here against the fake OneDrive with a pretend synced folder."""
+    import live_check
+    base, _, fake, _, _ = live
+    real = fake.upload
+
+    def synced(path, data, **k):
+        res = real(path, data, **k)
+        target = tmp_path / "sync" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return res
+    fake.upload = synced
+    args = (base, str(tmp_path / "sync"), "correct-horse-battery-staple", str(tmp_path / "data" / "client"))
+    assert live_check.run(*args), capsys.readouterr().out
+    monkeypatch.setattr(live_check, "SYNC_SECONDS", 0)
+    fake.upload = real  # nothing arrives on the Mac: the check must fail
+    monkeypatch.setattr(live_check.time, "strftime", lambda *a: "second-run")
+    assert not live_check.run(*args)

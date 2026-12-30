@@ -40,6 +40,7 @@ connectors, and a Mac or Linux computer for the setup (about 30 minutes, once).
 | `comment_word` | Add margin comments to words or paragraphs |
 | `annotate_pdf` | Highlight a quoted passage (with an optional note) or add a margin note on a PDF page |
 | `edit_powerpoint`, `edit_excel` | Replace slide text, set cell values |
+| `upload_file` | Save any finished file (PDF, image, Word, ...) unchanged, up to 10 MB, in parts if needed; never overwrites; returns size and SHA-256 |
 | `create_file`, `create_folder` | New .docx, .xlsx, .md, .txt, .csv; never overwrites |
 | `move_file` | Rename or move a file or folder inside the app folder; never overwrites, keeps the file type |
 | `delete_file` | Delete one file (never a folder); needs the file's exact name as confirmation; recycle bin keeps it 30 days |
@@ -145,6 +146,8 @@ onedrive.com). Sharing links keep working after the move.
   save them as `.docx/.pptx/.xlsx` first.
 - Excel workbooks with charts, pictures, pivot tables or macros can be read but not edited (the editing
   library would drop those parts).
+- Claude can send about 64 KB per call, so `upload_file` needs many calls for a big file (1 MB: about 16-22). Parts
+  wait on the server's volume and are deleted once the file is saved, or 24 hours after the last part.
 - PDF highlights need a text layer. On scanned pages without one, `annotate_pdf` can add a margin note
   but cannot highlight. Password-protected PDFs can't be annotated.
 - `search_files` looks at names; `search_text` and `find_in_file` look at the text. The first full-text
@@ -162,6 +165,8 @@ onedrive.com). Sharing links keep working after the move.
 - Sign every Claude session out: set a new `CONNECTOR_PASSPHRASE` with `flyctl secrets set` and deploy.
 - The Azure secret expires after 24 months: create a new one in Azure and set `MS_CLIENT_SECRET` again.
 - Tests: `uv run --python 3.13 --with-requirements requirements.txt --with pytest pytest -q tests`
+- Check uploads against the real server (Mac with the OneDrive app):
+  `uv run --python 3.13 --with-requirements requirements.txt python tests/live_check.py`
 
 ### Deploy on every push (optional)
 
